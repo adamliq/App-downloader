@@ -4,7 +4,7 @@ Splunk Cloud makes it hard to export search results that run to gigabytes: the U
 
 | | `large_export/`: Splunk app | `tools/splunk_export.py`: CLI |
 |---|---|---|
-| Runs | In the browser, through Splunk Web | Anywhere with Python 3.8+ |
+| Runs | In the browser, through Splunk Web | Anywhere with Python 3.9+ (`pip install .` → `splunk-export`) |
 | Needs | App installed; Chrome/Edge recommended | REST API (8089) access plus a token |
 | Fetch method | Job per time slice, paged `/results` | Streaming `/search/v2/jobs/export` per slice |
 | Splitting | By size and/or rows, one ordered file sequence | By size and/or rows, per slice |
