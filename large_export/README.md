@@ -24,4 +24,14 @@ Microsoft Edge and Chrome are the supported browsers for large exports:
 - Resume continues in the same folder without choosing it again.
 - Only one tab per Splunk site can run an export at a time.
 
+Other features: Estimate (rows, size, files) before starting; automatic slice
+sizing from an event count; newest-first or oldest-first row order; CSV, JSON
+Lines or raw events; SHA-256 checksums in the manifest and "Verify a folder";
+a log file saved with the export; the form can be prefilled from a link
+(?search=...&earliest=...&latest=... or ?sid=...).
+
+Admins: restrict who can export with the app's or view's read permission.
+The "Large Export audit" dashboard (admins only) lists exports found in the
+audit log; the app tags its searches with a ```large_export:<id>``` comment.
+
 See README.md and docs/RESEARCH.md in the source repository for details.

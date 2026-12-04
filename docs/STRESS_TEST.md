@@ -65,7 +65,7 @@ DENSITY=266 PAD=250 SLICE=15m JOB_CAP=300000 PAUSE_AT=0.5 SPLIT=1GB \
 
 ## Problems found and fixed
 
-1. **Long time ranges crashed the export.** The checkpoint stored the full slice list. A year in 1-minute slices made a 23M-character checkpoint, above the browser's localStorage quota (about 5M), so the first save threw. *Fix:* slices are generated lazily from a time grid, keeping only a small window plus split halves. The checkpoint is now constant-size (under 6K characters in every scenario), and file entries are stored compactly as `[rows, bytes]`. A failed checkpoint save now gives a warning instead of killing the export.
+1. **Long time ranges crashed the export.** The checkpoint stored the full slice list. A year in 1-minute slices made a 23M-character checkpoint, above the browser's localStorage quota (about 5M), so the first save threw. *Fix:* slices are generated lazily from a time grid, keeping only a small window plus split halves. The checkpoint no longer grows with the number of slices (under 7K characters in every scenario); it holds one short entry per finished file (rows, sizes and, since 1.4, its SHA-256). A failed checkpoint save now gives a warning instead of killing the export.
 2. **A vanished search job stopped the export.** A 404 from `/results` mid-slice (job TTL expired, deleted by an admin, search head restarted) failed the run and needed a manual Resume. *Fix:* the slice is re-dispatched automatically and continues from the same row (up to 3 times per slice), with a warning.
 3. **Jobs dispatched ahead were left running after an error or pause.** Their deletion was fire-and-forget. *Fix:* deletion is awaited (bounded to 5 s) before the error surfaces. **Discard** and starting a new export now also delete the job that was kept alive for resuming.
 4. **A stalled disk write hung the app forever**, still showing "searching", with no error. Found during the uncompressed volume run (see the note below). *Fix:* a 2-minute watchdog on every write and file close. A stall becomes a clear error, and the progress already saved stays resumable.
@@ -177,3 +177,35 @@ Measured first: with gzip switched off the 9.6M-row browser run is only about 10
 | The browser is asked to keep the checkpoint and remembered folder under storage pressure. | Not checked automatically. |
 
 AppInspect 4.4.0: 0 errors, 0 failures, 0 warnings (it had 2 warnings before: `app.conf` lacked an `[id]` stanza).
+
+## App 1.4.0: review items
+
+All of the following are covered by `tests/test_engine.mjs` (26 tests) and `tests/e2e_browser.mjs` unless noted. Against the mock only.
+
+| Change | How it was checked |
+|---|---|
+| Every job the app starts carries a tag; tagged leftovers are deleted at the end and on Discard. | The mock creates a job and drops the reply; the retry starts a second job; after the export no job is left. |
+| Row order is consistent: newest first (default, free) or oldest first (`\| reverse` per slice). | Sequence numbers strictly descending / ascending across slices and files, including after truncation splits and a pause/resume. |
+| The job of a paused export is kept alive while the page is open (touched every 10 minutes). | API call tested; the page timer is not. |
+| A log file per run is saved with the export. | Unit and browser tests. |
+| One "network is offline" message instead of one per request. | Seen in the browser test log; not asserted. |
+| SHA-256 and size of every file in the manifest. | Compared with Node's implementation for random data and chunking, and for every exported file. |
+| **Verify a folder**: missing files, wrong size, wrong checksum, leftovers. | Unit test with a flipped byte, a deleted file and a `.crswap` leftover; browser test before and after changing a file. |
+| Count check (optional): `\| stats count` per slice. | Runs once per slice, agrees, leaves no jobs behind. |
+| Automatic slice sizing (optional) from one counting search. | With a 200-row job cap, fixed 1 h slices need truncation splits; auto-sized slices need none and the export is exact. |
+| **Estimate**: rows, size, files, jobs, busiest period. | Rows exact, size within 5% of the real export. |
+| Raw-events format. | One `_raw` per line; clear error if the results have no `_raw`. |
+| Search mode option; searches tagged for the audit log; audit dashboard. | Parameters and search text checked against the mock. **The dashboard's query has never run on a real Splunk.** |
+| Form prefilled from a link; last settings remembered. | Browser test. |
+
+Cost of checksums in the 9.6M-row browser run: none measurable with gzip (93k rows/s); about 18% without gzip (88k vs 107k rows/s), because 3.3 GB instead of 223 MB is hashed. Verify read the 3.3 GB back in 20 s.
+
+115M-row run on 1.4.0 (newest-first order, checksums on, pause and resume): 17.7 min, 108,400 rows/s, every row present once, 41 files, 0 warnings; the app's own Verify then passed all 41 files. Worker memory: 39 MB live in the first quarter, 45 MB in the last.
+
+AppInspect 4.4.0 on 1.4.0: 0 errors, 0 failures, 0 warnings.
+
+### Not implemented, on purpose
+
+- **Requesting CSV from Splunk and streaming it to disk.** Splitting files, dropping internal fields and keeping headers stable all depend on the exact CSV Splunk returns (multivalue columns, quoting), which the mock would only imitate. The browser is also not the limit in these tests. This needs a real stack first.
+- **Parallel slice downloads into per-slice files.** Jobs already run ahead in parallel and three result pages download at once, so the remaining gain is small and it would change the output layout.
+- **A custom capability.** A check made in the browser can be bypassed, so it would look like a control without being one. Use the view's read permission (see the README).

@@ -53,7 +53,10 @@ try {
     }
     return out;
   });
-  const names = Object.keys(folder).sort();
+  const logFile = Object.keys(folder).find((n) => /^web_log_\d{8}_\d{6}\.txt$/.test(n));
+  assert.ok(logFile, 'log file saved next to the export');
+  assert.match(folder[logFile], /INFO Done: 1,440 rows/);
+  const names = Object.keys(folder).filter((n) => n !== logFile).sort();
   assert.deepEqual(names, ['web_manifest.json', 'web_part00001.csv.gz', 'web_part00002.csv.gz', 'web_part00003.csv.gz', 'web_part00004.csv.gz']);
   const manifest = JSON.parse(folder['web_manifest.json']);
   assert.equal(manifest.rows, 1440);
@@ -160,6 +163,41 @@ try {
   assert.match(log5, /network is offline|Request failed \(Network error/i);
   assert.match(await page.title(), /^Done - /);
   console.log('network drop survived OK:', /network is offline/.test(log5) ? 'waited while offline' : 'retried');
+
+  // ---- 6. Verify a folder: passes, then catches a changed file ----
+  await page.click('.lx-verify');
+  await page.waitForFunction(() => /Verified:|Verification failed/.test(document.querySelector('.lx-log').textContent), null, { timeout: 30000 });
+  assert.match(await page.textContent('.lx-log'), /Verified: 1 file\(s\), 2,160 rows/);
+  await page.evaluate(async () => {
+    const dir = await (await navigator.storage.getDirectory()).getDirectoryHandle('offline-test');
+    const fh = await dir.getFileHandle('off_part00001.csv.gz');
+    const bytes = new Uint8Array(await (await fh.getFile()).arrayBuffer());
+    bytes[bytes.length >> 1] ^= 1;
+    const w = await fh.createWritable();
+    await w.write(bytes);
+    await w.close();
+  });
+  await page.click('.lx-verify');
+  await page.waitForFunction(() => /Verification failed/.test(document.querySelector('.lx-log').textContent), null, { timeout: 30000 });
+  assert.match(await page.textContent('.lx-log'), /off_part00001\.csv\.gz: contents differ.*Verification failed: 1 problem/s);
+  console.log('verify OK');
+
+  // ---- 7. Estimate ----
+  await fetch(origin + '/_mock?' + new URLSearchParams({ opts: JSON.stringify({ slow_polls: 1 }) }));
+  await page.click('.lx-estimate');
+  await page.waitForFunction(() => /About [\d,]+ rows|error/i.test(document.querySelector('.lx-log').textContent), null, { timeout: 30000 });
+  assert.match(await page.textContent('.lx-log'), /About 2,160 rows, .* in about 1 file\(s\) and 6 search job\(s\)/);
+  console.log('estimate OK');
+
+  // ---- 8. Settings are remembered; a link prefills the form ----
+  await page.goto(page_url + '?search=' + encodeURIComponent('index=linked | fields host') + '&earliest=-2h%40h&format=jsonl&order=oldest');
+  const form = await page.evaluate(() => Object.fromEntries(['search', 'earliest', 'latest', 'slice', 'format', 'order', 'maxRows'].map((n) => [n, document.querySelector('[name="' + n + '"]').value])));
+  assert.deepEqual(form, { search: 'index=linked | fields host', earliest: '-2h@h', latest: 'now', slice: '1h', format: 'jsonl', order: 'oldest', maxRows: '0' });
+  await page.goto(page_url + '?sid=1700000000.42');
+  assert.equal(await page.inputValue('input[name=sid]'), '1700000000.42');
+  assert.equal(await page.isVisible('input[name=sid]'), true);
+  assert.equal(await page.isVisible('textarea[name=search]'), false);
+  console.log('remembered settings + link prefill OK');
   console.log('E2E PASS');
 } finally {
   await browser.close();

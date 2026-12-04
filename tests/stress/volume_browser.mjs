@@ -139,6 +139,13 @@ try {
 
   // Verify in the page: stream every file back, count rows, check each seq exactly once.
   const fullLog = await page.textContent('.lx-log');
+
+  // The app's own check of the folder against the manifest (sizes and SHA-256).
+  const tv = Date.now();
+  await page.click('.lx-verify');
+  await page.waitForFunction(() => /Verified:|Verification failed|ERROR/.test(document.querySelector('.lx-log').textContent), null, { timeout: 60 * 60 * 1000 });
+  const verifyLog = await page.textContent('.lx-log');
+  const appVerify = { ok: /Verified:/.test(verifyLog), seconds: +((Date.now() - tv) / 1000).toFixed(1), result: verifyLog.split(/\d+:\d+:\d+ [AP]M\s+/).pop().slice(0, 200) };
   const check = await page.evaluate(async ({ FIRST_SEQ, ROWS, FORMAT }) => {
     const dir = await (await navigator.storage.getDirectory()).getDirectoryHandle('volume');
     const seen = new Uint8Array(ROWS);
@@ -149,6 +156,7 @@ try {
     for (const name of names) {
       const f = await (await dir.getFileHandle(name)).getFile();
       if (name.endsWith('manifest.json')) { manifest = JSON.parse(await f.text()); continue; }
+      if (/_log_[0-9_]+\.txt$/.test(name)) continue;
       files++;
       diskBytes += f.size;
       let s = f.stream();
@@ -217,7 +225,8 @@ try {
   };
   // CSV rows span two lines (the multivalue field holds a newline), so a line-based
   // reader sees exactly one continuation line per row.
-  report.ok = check.rows === ROWS && !check.missing && !check.dups && check.bad === (FORMAT === 'csv' ? ROWS : 0) && check.manifestRows === ROWS && check.maxPart <= SPLIT_BYTES;
+  report.appVerify = appVerify;
+  report.ok = appVerify.ok && check.rows === ROWS && !check.missing && !check.dups && check.bad === (FORMAT === 'csv' ? ROWS : 0) && check.manifestRows === ROWS && check.maxPart <= SPLIT_BYTES;
   console.log(JSON.stringify(report, null, 1));
   process.exitCode = report.ok ? 0 : 1;
 } finally {

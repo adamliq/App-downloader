@@ -345,3 +345,180 @@ test('wide rows reduce the number of result pages in flight; progress carries an
   assert.equal(LX.formatDuration(600), '10 min');
   assert.equal(LX.formatDuration(2 * 3600 + 5 * 60), '2h 05m');
 });
+
+// ---------------------------------------------------------------- 1.4 features
+import { createHash, randomBytes } from 'node:crypto';
+
+function memDir(files) {
+  return {
+    list: async () => Object.keys(files).map((name) => ({ name, size: files[name].length })),
+    read: async (name) => {
+      let sent = false;
+      return { read: async () => (sent ? { done: true } : ((sent = true), { done: false, value: files[name] })) };
+    }
+  };
+}
+
+const seqsOf = (sink, prefix) => readParts(sink.files, prefix).flatMap((p) => parseCsv(p.text)).map((r) => Number(r.seq));
+
+test('SHA-256 matches a reference implementation for any chunking', () => {
+  for (let t = 0; t < 200; t++) {
+    const data = randomBytes(Math.floor(Math.random() * 3000));
+    const h = new LX.Sha256();
+    for (let i = 0; i < data.length;) { const k = 1 + Math.floor(Math.random() * 150); h.update(data.subarray(i, i + k)); i += k; }
+    assert.equal(h.hex(), createHash('sha256').update(data).digest('hex'));
+  }
+});
+
+test('manifest checksums match the files; verify finds tampering, missing and leftover files', async () => {
+  await mock({ reset: 1 });
+  const sink = LX.memorySinkFactory();
+  const m = await LX.runExport({ api: api(), sinkFactory: sink, log: quiet, writeLog: true, config: { search: 'index=main', earliest: '-3h', sliceSec: 3600, maxRows: 400, prefix: 'v1' } });
+  assert.equal(m.parts.length, 3);
+  for (const p of m.parts) {
+    assert.equal(p.sha256, createHash('sha256').update(sink.files[p.file]).digest('hex'));
+    assert.equal(p.bytes, sink.files[p.file].length);
+  }
+  const logName = Object.keys(sink.files).find((n) => /^v1_log_\d{8}_\d{6}\.txt$/.test(n));
+  assert.ok(logName, 'log file written');
+  assert.match(Buffer.from(sink.files[logName]).toString(), /INFO Done: 1,080 rows/);
+
+  let r = await LX.verifyExport(memDir(sink.files));
+  assert.deepEqual([r.ok, r.files, r.rows, r.problems, r.extras], [true, 3, 1080, [], []]);
+
+  const bad = { ...sink.files };
+  const flipped = Uint8Array.from(bad['v1_part00002.csv.gz']);
+  flipped[flipped.length >> 1] ^= 1;
+  bad['v1_part00002.csv.gz'] = flipped;
+  delete bad['v1_part00003.csv.gz'];
+  bad['v1_part00009.csv.gz.crswap'] = new Uint8Array(3);
+  r = await LX.verifyExport(memDir(bad));
+  assert.equal(r.ok, false);
+  assert.equal(r.problems.length, 2);
+  assert.match(r.problems.join('\n'), /part00002.*SHA-256 mismatch/);
+  assert.match(r.problems.join('\n'), /part00003.*missing/);
+  assert.deepEqual(r.extras, ['v1_part00009.csv.gz.crswap']);
+
+  r = await LX.verifyExport(memDir({ 'x.txt': new Uint8Array(1) }));
+  assert.match(r.problems[0], /No manifest/);
+});
+
+test('row order: newest first and oldest first are consistent across slices and files', async () => {
+  await mock({ reset: 1 });
+  for (const [order, sign] of [['newest', -1], ['oldest', 1]]) {
+    const sink = LX.memorySinkFactory();
+    const m = await LX.runExport({ api: api(), sinkFactory: sink, log: quiet, config: { search: 'index=main', earliest: '-5h', sliceSec: 3600, parallel: 3, maxRows: 700, order, prefix: 'o' + order } });
+    assert.equal(m.rows, 1800);
+    assert.equal(m.order, order);
+    const seqs = seqsOf(sink, 'o' + order);
+    assert.equal(new Set(seqs).size, 1800);
+    for (let i = 1; i < seqs.length; i++) assert.equal(Math.sign(seqs[i] - seqs[i - 1]), sign, order + ' at row ' + i);
+  }
+});
+
+test('newest-first order survives truncation splits and a pause/resume', async () => {
+  await mock({ reset: 1, job_cap: 100 });
+  const sink = LX.memorySinkFactory();
+  const cps = LX.memoryCheckpoints();
+  const ctl = new AbortController();
+  const a = api();
+  const real = a.fetchPage.bind(a);
+  let calls = 0;
+  a.fetchPage = async (...args) => { if (++calls === 4) ctl.abort(); return real(...args); };
+  const cfg = { search: 'index=main', earliest: '-2h', sliceSec: 3600, pageSize: 40, maxRows: 150, prefix: 'os' };
+  await assert.rejects(LX.runExport({ api: a, sinkFactory: sink, checkpoints: cps, signal: ctl.signal, log: quiet, config: cfg }), { name: 'AbortError' });
+  const m = await LX.runExport({ api: api(), sinkFactory: sink, checkpoints: cps, resumeFrom: cps.load(), log: quiet });
+  assert.equal(m.rows, 720);
+  const seqs = seqsOf(sink, 'os');
+  assert.equal(new Set(seqs).size, 720);
+  for (let i = 1; i < seqs.length; i++) assert.ok(seqs[i] < seqs[i - 1]);
+  await mock({ job_cap: 0 });
+});
+
+test('jobs are tagged; a job whose dispatch response was lost is cleaned up at the end', async () => {
+  await mock({ reset: 1, drop_jobs: 1, lose_dispatch: 1 });
+  const a = api();
+  a.retryDelayMs = 1;
+  const logs = [];
+  const m = await LX.runExport({ api: a, sinkFactory: LX.memorySinkFactory(), retryDelayMs: 1, log: (l, msg) => logs.push(msg), config: { search: 'index=main', earliest: '-2h', sliceSec: 3600, searchMode: 'fast', prefix: 'tag' } });
+  assert.equal(m.rows, 720);
+  assert.match(m.exportId, /^[a-z0-9]{12}$/);
+  assert.ok(logs.some((x) => /Removed 1 leftover search job/.test(x)), logs.join('\n'));
+  const st = await mock();
+  assert.deepEqual(st.jobs, [], 'no jobs left behind');
+  const searches = st.searches.filter((x) => x && !/addinfo/.test(x));
+  assert.ok(searches.length >= 3);
+  for (const x of searches) assert.ok(x.endsWith(' ```large_export:' + m.exportId + '```'), x);
+});
+
+test('the search is left alone when tagging is off; search mode is passed on', async () => {
+  await mock({ reset: 1, drop_jobs: 1 });
+  const seen = [];
+  const a = api();
+  const dispatch = a.dispatch.bind(a);
+  a.dispatch = (o, s) => { seen.push(o); return dispatch(o, s); };
+  await LX.runExport({ api: a, sinkFactory: LX.memorySinkFactory(), log: quiet, config: { search: 'index=main', earliest: '-1h', sliceSec: 0, auditTag: false, order: 'oldest', searchMode: 'verbose', prefix: 'nt' } });
+  assert.equal(seen[0].search, 'search index=main | reverse');
+  assert.equal(seen[0].searchMode, 'verbose');
+});
+
+test('planBoundaries cuts slices of about the target size and isolates dense buckets', () => {
+  const b = LX.planBoundaries(0, 600, [[0, 50], [60, 50], [120, 50], [180, 500], [240, 10], [300, 10], [540, 10]], 60, 100);
+  assert.deepEqual(b, [0, 120, 180, 240, 600]);
+  assert.deepEqual(LX.planBoundaries(5, 95, [], 60, 100), [5, 95]);
+  assert.deepEqual(LX.planBoundaries(30, 200, [[0, 500]], 60, 100), [30, 60, 200]);
+});
+
+test('automatic slice sizing: exact, and no truncation splits where fixed slices would need them', async () => {
+  await mock({ reset: 1, job_cap: 200 });
+  const run = async (extra, prefix) => {
+    const sink = LX.memorySinkFactory();
+    const logs = [];
+    const m = await LX.runExport({ api: api(), sinkFactory: sink, log: (l, msg) => logs.push(msg), config: { search: 'index=main', earliest: '-4h', sliceSec: 3600, prefix, ...extra } });
+    return { m, logs, seqs: seqsOf(sink, prefix) };
+  };
+  const fixed = await run({}, 'fx');
+  assert.ok(fixed.logs.some((x) => /splitting it in two/.test(x)), 'baseline: 360 rows per hour against a 200-row cap must split');
+  const auto = await run({ autoSlice: true, targetRows: 150 }, 'au');
+  assert.equal(auto.m.rows, 1440);
+  assert.equal(new Set(auto.seqs).size, 1440);
+  assert.equal(auto.logs.some((x) => /splitting it in two/.test(x)), false, auto.logs.join('\n'));
+  assert.equal(auto.m.planned.rows, 1440);
+  assert.ok(auto.m.slices >= 10 && auto.m.slices <= 13, 'slices: ' + auto.m.slices);
+  assert.deepEqual((await mock({ job_cap: 0 })).jobs, []);
+});
+
+test('count check runs once per slice and agrees; estimate predicts the export', async () => {
+  await mock({ reset: 1, drop_jobs: 1 });
+  const cfg = { search: 'index=main', earliest: '-3h', sliceSec: 3600, gzip: false, prefix: 'cc' };
+  const est = await LX.estimateExport({ api: api(), config: cfg, log: quiet });
+  const sink = LX.memorySinkFactory();
+  const m = await LX.runExport({ api: api(), sinkFactory: sink, log: quiet, config: { ...cfg, countCheck: true } });
+  assert.deepEqual(m.countCheck, { run: 3, mismatches: 0 });
+  assert.equal(m.warningCount, 0);
+  assert.equal(est.rows, m.rows);
+  assert.equal(est.slices, 3);
+  assert.equal(est.maxBucket, 6);
+  assert.ok(Math.abs(est.bytes - m.bytes_uncompressed) / m.bytes_uncompressed < 0.05, est.bytes + ' vs ' + m.bytes_uncompressed);
+  assert.deepEqual((await mock()).jobs, []);
+});
+
+test('raw format writes _raw only, and says so when _raw is missing', async () => {
+  await mock({ reset: 1 });
+  const sink = LX.memorySinkFactory();
+  const m = await LX.runExport({ api: api(), sinkFactory: sink, log: quiet, config: { search: 'index=main', earliest: '-1h', sliceSec: 0, format: 'raw', gzip: false, prefix: 'raw' } });
+  assert.equal(m.rows, 360);
+  const lines = Buffer.from(sink.files['raw_part00001.txt']).toString().trimEnd().split('\n');
+  assert.equal(lines.length, 360);
+  for (const l of lines) assert.match(l, /^event \d+ status=20\d msg="hello, "world""$/);
+  await assert.rejects(LX.runExport({ api: api(), sinkFactory: LX.memorySinkFactory(), log: quiet, config: { search: 'index=main', earliest: '-1h', sliceSec: 0, format: 'raw', fieldList: ['host'], prefix: 'raw2' } }), /needs the _raw field/);
+});
+
+test('touching a job reaches Splunk', async () => {
+  await mock({ reset: 1, drop_jobs: 1 });
+  const a = api();
+  const sid = await a.dispatch({ search: 'search index=main', earliest: 1699990000, latest: 1699993600 });
+  await a.touchJob(sid);
+  assert.deepEqual((await mock()).touches, [[sid, 'touch']]);
+  await a.deleteJob(sid);
+});

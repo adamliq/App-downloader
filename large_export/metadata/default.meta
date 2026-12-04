@@ -7,3 +7,7 @@ export = none
 
 [views/large_export]
 access = read : [ * ], write : [ admin, sc_admin ]
+
+# The audit view reads the _audit index: admins only.
+[views/large_export_audit]
+access = read : [ admin, sc_admin ], write : [ admin, sc_admin ]

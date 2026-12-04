@@ -174,6 +174,8 @@ class State:
         self.require_csrf = True
         self.requests = []
         self.deleted = set()
+        self.touches = []
+        self.lose_dispatch = 0
         self.opts = dict(DEFAULT_OPTS)
         self.fork = False
         import random
@@ -250,12 +252,16 @@ class Handler(BaseHTTPRequestHandler):
                 STATE.maxresultrows = 1000
                 STATE.faults = {'error': 0, 'reset': 0, 'vanish': 0}
                 STATE.requests = []
+                STATE.touches = []
+                STATE.lose_dispatch = 0
             if 'job_cap' in q:
                 STATE.job_cap = int(q['job_cap']) or None
             if 'fail_results_once' in q:
                 STATE.fail_results_once = int(q['fail_results_once'])
             if 'maxresultrows' in q:
                 STATE.maxresultrows = int(q['maxresultrows'])
+            if 'lose_dispatch' in q:
+                STATE.lose_dispatch = int(q['lose_dispatch'])
             if q.get('drop_jobs'):
                 STATE.jobs.clear()
             if 'opts' in q:
@@ -264,7 +270,9 @@ class Handler(BaseHTTPRequestHandler):
                 STATE.rng = random.Random(STATE.opts['seed'])
             info = {'jobs': sorted(STATE.jobs), 'deleted': sorted(STATE.deleted), 'requests': len(STATE.requests),
                     'dispatches': sum(1 for r in STATE.requests if r[1] == 'search/jobs' and r[2].get('exec_mode') == 'normal'),
-                    'faults': STATE.faults}
+                    'faults': STATE.faults, 'touches': STATE.touches,
+                    'job_info': {sid: {'search': j.get('search'), 'custom': j.get('custom'), 'params': j.get('params')} for sid, j in STATE.jobs.items()},
+                    'searches': [r[2].get('search') for r in STATE.requests if r[1] == 'search/jobs' and r[0] == 'POST'][-200:]}
         self._send(200, info)
 
     def _static(self, name):
@@ -312,6 +320,16 @@ class Handler(BaseHTTPRequestHandler):
             return self._create_job(p)
         if rel in ('search/v2/jobs/export', 'search/jobs/export') and self.command == 'POST':
             return self._export(p)
+        if rel == 'search/jobs' and self.command == 'GET':
+            with STATE.lock:
+                entries = [{'name': sid, 'content': {'sid': sid, 'custom': j.get('custom') or {}}} for sid, j in STATE.jobs.items()]
+            return self._send(200, {'entry': entries})
+        m = re.match(r'^search/jobs/([^/]+)/control$', rel)
+        if m and self.command == 'POST':
+            if m.group(1) not in STATE.jobs:
+                return self._err(404, 'Unknown sid.')
+            STATE.touches.append((m.group(1), p.get('action')))
+            return self._send(200, {'messages': []})
         m = re.match(r'^search/jobs/([^/]+)(/results)?$', rel)
         if m:
             sid = m.group(1)
@@ -334,7 +352,29 @@ class Handler(BaseHTTPRequestHandler):
             if 'addinfo' not in p.get('search', ''):
                 return self._err(400, 'mock only supports addinfo oneshots')
             return self._send(200, {'results': [{'info_min_time': '%.3f' % e, 'info_max_time': '%.3f' % l}]})
+        # The few bits of SPL the app appends to the user's search.
+        spl = re.sub(r'```.*?```', '', p.get('search', '')).strip()
+        custom = {k[len('custom.'):]: v for k, v in p.items() if k.startswith('custom.')}
+        table = None
+        m = re.search(r'\|\s*bin _time span=(\d+)s\s*\|\s*stats count by _time\s*\|\s*rename _time as t\s*\|\s*fields t count\s*$', spl)
+        if m:
+            span = int(m.group(1))
+            counts = {}
+            for t in event_times(e, l, STATE.opts):
+                b = (t[0] if isinstance(t, tuple) else t) // span * span
+                counts[b] = counts.get(b, 0) + 1
+            table = (['t', 'count'], [[str(b), str(c)] for b, c in sorted(counts.items())])
+        elif re.search(r'\|\s*stats count\s*$', spl):
+            table = (['count'], [[str(len(event_times(e, l, STATE.opts)))]])
+        if table:
+            with STATE.lock:
+                STATE.counter += 1
+                sid = 'mock.%d' % STATE.counter
+                STATE.jobs[sid] = {'times': table[1], 'table': table, 'polls': 0, 'finalized': False, 'search': p.get('search'), 'custom': custom}
+            return self._send(201, {'sid': sid})
         times = event_times(e, l, STATE.opts)
+        if re.search(r'\|\s*reverse\s*$', spl):
+            times = times[::-1]
         finalized = False
         max_count = int(p.get('max_count') or 10000)
         caps = [max_count] + ([STATE.job_cap] if STATE.job_cap else [])
@@ -348,7 +388,16 @@ class Handler(BaseHTTPRequestHandler):
         with STATE.lock:
             STATE.counter += 1
             sid = 'mock.%d' % STATE.counter
-            STATE.jobs[sid] = {'times': times, 'polls': 0, 'finalized': finalized, 'search': p.get('search')}
+            STATE.jobs[sid] = {'times': times, 'polls': 0, 'finalized': finalized, 'search': p.get('search'), 'custom': custom,
+                               'params': {k: v for k, v in p.items() if k != 'search'}}
+            lose = STATE.lose_dispatch > 0
+            if lose:
+                STATE.lose_dispatch -= 1
+        if lose:
+            # The job exists, but the client never hears about it.
+            self.close_connection = True
+            self.connection.shutdown(2)
+            return
         self._send(201, {'sid': sid})
 
     def _status(self, sid, job):
@@ -383,6 +432,9 @@ class Handler(BaseHTTPRequestHandler):
         count = int(p.get('count', 100)) or STATE.maxresultrows
         count = min(count, STATE.maxresultrows)
         opts = STATE.opts
+        if job.get('table'):
+            fields, rows = job['table']
+            return self._send(200, {'preview': False, 'init_offset': offset, 'messages': [], 'fields': fields, 'rows': rows[offset:offset + count]})
         events = [make_event(t, opts) for t in job['times'][offset:offset + count]]
         del job
         wanted = p.get('f')
