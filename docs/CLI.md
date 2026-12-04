@@ -91,6 +91,7 @@ Files are named per slice, because slices finish out of order when run in parall
 | `--parallel` | Number of slices exported at once, each in its own process. 4 is a good start. Keep it within your role's concurrent search quota. |
 | `--format` | `csv` (multivalue fields newline-joined, like Splunk's own export) or `jsonl` (multivalues as arrays). |
 | `--split-size` / `--split-rows` | Roll to a new file after this many *uncompressed* bytes / rows. |
+| `--gzip-level 1-9` | Default 6. Level 1 writes roughly 15% faster for files about 15% larger; worth it only when the CLI itself, not Splunk, is the bottleneck. |
 | `--fields a,b,c` | Fixed columns, everything else dropped. Or trim in SPL with `\| fields ...`, usually the biggest size saving. |
 | `--timeout` | Seconds without data before a stream counts as stalled and is retried (default 300). |
 | `--sid <id>` | Export the results of an existing job instead. It waits if the job is still running. |

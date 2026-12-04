@@ -13,6 +13,7 @@ Endpoints (with or without the Splunk Web prefix /<locale>/splunkd/__raw):
   POST {ns}/search/v2/jobs/export           streaming output_mode=json
 It also serves the app's dashboard harness for the browser test.
 """
+import hashlib
 import json
 import os
 import re
@@ -42,6 +43,7 @@ def parse_time(value, now):
 DEFAULT_OPTS = {
     'step': STEP,        # seconds between events
     'pad': 0,            # extra bytes appended to _raw
+    'noise': 0,          # extra bytes of pseudo-random text in _raw (realistic gzip ratio)
     'weird': False,      # hostile values: unicode, CR/LF, quotes, tabs, leading spaces
     'wide': 0,           # number of extra fields f0..fN on every event
     'drift': 0,          # each event gets one of N rotating field names (schema drift)
@@ -110,6 +112,9 @@ def make_event(t, opts=None):
         return ev
     if o['pad']:
         ev['_raw'] += ' pad=' + ('%d' % n * (o['pad'] // len(str(n)) + 1))[:o['pad']]
+    if o.get('noise'):
+        h = hashlib.md5(b'%d.%d' % (n, j)).hexdigest()
+        ev['_raw'] += ' sid=' + (h * (o['noise'] // 32 + 1))[:o['noise']]
     if o['weird']:
         ev['weird'] = WEIRD[n % len(WEIRD)]
         ev['_raw'] += ' ' + WEIRD[(n + 3) % len(WEIRD)]
@@ -121,6 +126,39 @@ def make_event(t, opts=None):
     if o['huge_every'] and n % o['huge_every'] == 0:
         ev['huge'] = ('%d ' % n) * (1048576 // (len(str(n)) + 1))
     return ev
+
+
+class LazyTimes:
+    """The newest-first event list of a time range, computed by index instead of
+    materialized (uniform data only: no gaps or bursts)."""
+
+    def __init__(self, earliest, latest, n, opts):
+        step = opts['step']
+        first = int(-(-earliest // step) * step)
+        count = max(0, int(-(-(latest - first) // step)))
+        self.last = first + (count - 1) * step
+        self.step, self.d = step, max(1, opts['density'])
+        self.n = min(n, count * self.d)
+
+    def __len__(self):
+        return self.n
+
+    def __getitem__(self, sl):
+        d, last, step = self.d, self.last, self.step
+        return [(last - (i // d) * step, d - 1 - i % d) for i in range(*sl.indices(self.n))]
+
+
+def stateless_job(sid):
+    m = re.fullmatch(r'mockf_([\d.]+)_([\d.]+)_(\d+)_(\d)', sid)
+    if not m:
+        return None
+    e, l, n, fin = float(m.group(1)), float(m.group(2)), int(m.group(3)), m.group(4) == '1'
+    o = STATE.opts
+    if o['gap_hours'] or o['burst']:
+        times = event_times(e, l, o)[:n]
+    else:
+        times = LazyTimes(e, l, n, o)
+    return {'times': times, 'polls': 10 ** 6, 'finalized': fin}
 
 
 class State:
@@ -137,6 +175,7 @@ class State:
         self.requests = []
         self.deleted = set()
         self.opts = dict(DEFAULT_OPTS)
+        self.fork = False
         import random
         self.rng = random.Random(1)
         self.faults = {'error': 0, 'reset': 0, 'vanish': 0}
@@ -276,7 +315,7 @@ class Handler(BaseHTTPRequestHandler):
         m = re.match(r'^search/jobs/([^/]+)(/results)?$', rel)
         if m:
             sid = m.group(1)
-            job = STATE.jobs.get(sid)
+            job = STATE.jobs.get(sid) or stateless_job(sid)
             if not job:
                 return self._err(404, 'Unknown sid.')
             if self.command == 'DELETE':
@@ -302,6 +341,10 @@ class Handler(BaseHTTPRequestHandler):
         if len(times) > min(caps):
             finalized = STATE.job_cap is not None and len(times) > STATE.job_cap
             times = times[:min(caps)]
+        if STATE.fork:
+            # Each request runs in its own process, so nothing can be remembered:
+            # the sid itself carries what is needed to rebuild the job.
+            return self._send(201, {'sid': 'mockf_%r_%r_%d_%d' % (e, l, len(times), finalized)})
         with STATE.lock:
             STATE.counter += 1
             sid = 'mock.%d' % STATE.counter
@@ -327,7 +370,9 @@ class Handler(BaseHTTPRequestHandler):
         if p.get('output_mode') != 'json_rows':
             return self._err(400, 'mock supports json_rows only')
         with STATE.lock:
-            vanish = STATE.rng.random() < STATE.opts['vanish_rate']
+            rate = STATE.opts['vanish_rate']
+            # The first mid-job request always vanishes, so a run never passes without the fault.
+            vanish = STATE.rng.random() < rate or (rate > 0 and not STATE.faults['vanish'] and int(p.get('offset', 0)) > 0)
         if vanish:
             STATE.faults['vanish'] += 1
             for sid, j in list(STATE.jobs.items()):
@@ -339,6 +384,7 @@ class Handler(BaseHTTPRequestHandler):
         count = min(count, STATE.maxresultrows)
         opts = STATE.opts
         events = [make_event(t, opts) for t in job['times'][offset:offset + count]]
+        del job
         wanted = p.get('f')
         if wanted:
             fields = [wanted] if isinstance(wanted, str) else wanted
@@ -412,6 +458,7 @@ class ForkingServer(__import__('socketserver').ForkingMixIn, ThreadingHTTPServer
 
 
 def serve(port=0, fork=False):
+    STATE.fork = fork
     srv = (ForkingServer if fork else ThreadingHTTPServer)(('127.0.0.1', port), Handler)
     srv.daemon_threads = True
     th = threading.Thread(target=srv.serve_forever, daemon=True)
@@ -425,8 +472,12 @@ if __name__ == '__main__':
     ap.add_argument('port', nargs='?', type=int, default=8089)
     ap.add_argument('--fork', action='store_true', help='one process per request (throughput tests)')
     ap.add_argument('--opts', default='{}', help='JSON stress knobs (see DEFAULT_OPTS)')
+    ap.add_argument('--job-cap', type=int, default=0, help='server-side result cap per job (finalized)')
+    ap.add_argument('--maxresultrows', type=int, default=1000)
     a = ap.parse_args()
     STATE.opts.update(json.loads(a.opts))
+    STATE.job_cap = a.job_cap or None
+    STATE.maxresultrows = a.maxresultrows
     s = serve(a.port, fork=a.fork)
     print('mock splunkd on http://127.0.0.1:%d' % s.server_address[1], flush=True)
     try:

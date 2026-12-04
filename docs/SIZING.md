@@ -35,13 +35,14 @@ If you don't need `_raw`, end the search with `| fields _time host source <the f
 | gzip | on | 5–10× smaller files |
 | Split every | `1GB` | About 30–110 files for this volume; each opens comfortably in most tools |
 | Rows per request | `50000` | Splunk's default `maxresultrows`; larger values are silently capped |
+| Requests in flight | `3` (default) | Result pages of a job downloaded at once. Each one is held in memory until written, so lower it to 1–2 for very wide events (several KB per row). |
 | Browser | **Chrome or Edge**, "Choose folder & start" | Streams to disk with flat memory. The download-per-file fallback holds each file in memory, so don't use it at this volume. |
 
-That's 480 search jobs (5 days × 96 slices), each paged in about 5 requests of 50,000 rows, so roughly 2,400 result requests in total.
+That's 480 search jobs (5 days × 96 slices), each paged in about 5 requests of 50,000 rows (up to 3 at a time), so roughly 2,400 result requests in total.
 
 ## How long will it take?
 
-On real Splunk the time is dominated by **how fast your stack runs each 15-minute search and serves its results**, not by the browser. In testing, the browser side alone handled 50–60k rows/s. Estimate from a pilot:
+On real Splunk the time is dominated by **how fast your stack runs each 15-minute search and serves its results**, not by the browser. In testing, the browser side handled about 90k rows/s against a mock server. Estimate from a pilot:
 
 1. Export **one hour** with the settings above (4 slices, ~958k events).
 2. Multiply that time by **120** (5 days × 24 h).
@@ -70,6 +71,6 @@ The CLI writes files per slice, so expect at least one file per slice (480 here)
 
 ## Tested at this scale
 
-**CLI:** 114,912,000 events in 9 min 6 s (210k rows/s, 4 worker processes, against the mock), 480 files, every row checked. See [STRESS_TEST.md](STRESS_TEST.md#command-line-exporter).
+**CLI:** 114,912,000 events in 6 min 53 s (278k rows/s, 4 worker processes, against the mock), 480 files, every row checked. See [STRESS_TEST.md](STRESS_TEST.md#command-line-exporter).
 
 **App:** the whole run was reproduced against the mock server: 114,912,000 events (5 days × 266/s), with each job capped at 300,000 results to imitate a role's disk quota, and a Pause → Resume halfway through. Results are in [STRESS_TEST.md](STRESS_TEST.md#scale-test-5-days-at-23m-eventsday).

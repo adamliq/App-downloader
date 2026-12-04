@@ -222,3 +222,70 @@ test('size split and helpers', async () => {
 test('all-time range is rejected', async () => {
   await assert.rejects(LX.runExport({ api: api(), sinkFactory: LX.memorySinkFactory(), config: { search: 'x', earliest: '', latest: 'now' } }), /bounded earliest/);
 });
+
+// In-process API: `cap` rows per page at most, responses arrive out of order.
+function fakePagedApi(total, cap, makeRow) {
+  const st = { inFlight: 0, maxInFlight: 0, calls: [] };
+  return {
+    st,
+    resolveRange: async () => ({ min: 1000, max: 2000 }),
+    dispatch: async () => 'sid',
+    waitForJob: async () => ({ isDone: true, resultCount: total }),
+    getJob: async () => ({ isDone: true, resultCount: total }),
+    deleteJob: async () => {},
+    fetchPage: async (sid, offset, count) => {
+      st.calls.push(offset);
+      st.maxInFlight = Math.max(st.maxInFlight, ++st.inFlight);
+      await new Promise((r) => setTimeout(r, (offset * 7) % 13));
+      st.inFlight--;
+      const rows = [];
+      for (let i = offset; i < Math.min(total, offset + Math.min(count, cap)); i++) rows.push(makeRow(i));
+      return { fields: ['n', 'text'], rows };
+    }
+  };
+}
+
+test('result pages are fetched ahead but written in order, even when the server caps the page size', async () => {
+  for (const pageParallel of [1, 3, 6]) {
+    const a = fakePagedApi(1000, 70, (i) => [String(i), 'row ' + i]);
+    const sink = LX.memorySinkFactory();
+    const m = await LX.runExport({
+      api: a, sinkFactory: sink, log: quiet,
+      config: { search: 'x', earliest: '1', latest: '2', sliceSec: 0, gzip: false, pageSize: 100, pageParallel, prefix: 'pp' }
+    });
+    assert.equal(m.rows, 1000);
+    const rows = readParts(sink.files, 'pp').flatMap((p) => parseCsv(p.text));
+    assert.deepEqual(rows.map((r) => Number(r.n)), Array.from({ length: 1000 }, (_, i) => i));
+    assert.equal(a.st.maxInFlight, pageParallel);
+    // Every offset that was written was requested at a multiple of the real page size.
+    for (let o = 0; o < 1000; o += 70) assert.ok(a.st.calls.includes(o), 'offset ' + o);
+  }
+});
+
+test('byte counts and JSON lines are exact for non-ASCII rows', async () => {
+  const values = ['plain', 'café', '日本語', 'emoji \u{1F600}', 'lone \ud83d surrogate', ' padded ', 'q"uote', '', ['m1', 'mé'], null];
+  const makeRow = (i) => [String(i), values[i % values.length]];
+  for (const format of ['csv', 'jsonl']) {
+    const sink = LX.memorySinkFactory();
+    const m = await LX.runExport({
+      api: fakePagedApi(500, 200, makeRow), sinkFactory: sink, log: quiet,
+      config: { search: 'x', earliest: '1', latest: '2', sliceSec: 0, gzip: false, format, maxBytes: 2000, prefix: 'u' + format }
+    });
+    assert.equal(m.rows, 500);
+    assert.ok(m.parts.length > 3);
+    let n = 0;
+    for (const p of m.parts) {
+      const bytes = sink.files[p.file];
+      assert.equal(bytes.length, p.bytes_uncompressed, p.file);
+      assert.ok(bytes.length <= 2000);
+      if (format !== 'jsonl') { n += p.rows; continue; }
+      for (const line of Buffer.from(bytes).toString('utf8').split('\n').filter(Boolean)) {
+        const v = values[n % values.length];
+        const want = v === null ? { n: String(n) } : { n: String(n), text: v };
+        assert.equal(line, Buffer.from(JSON.stringify(want)).toString('utf8'));
+        n++;
+      }
+    }
+    assert.equal(n, 500);
+  }
+});

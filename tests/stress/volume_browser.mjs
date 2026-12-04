@@ -35,12 +35,14 @@ const PAUSE_AT = Number(process.env.PAUSE_AT || 0);
 const FIRST_SEQ = (NOW - SECONDS) * DENSITY;
 if (SECONDS * DENSITY !== ROWS) throw new Error('rows must be a multiple of DENSITY');
 
-const proc = spawn('python3', [path.join(here, '..', 'mock_splunkd.py'), '0'], { stdio: ['ignore', 'pipe', 'inherit'] });
+// The mock forks one process per request, so parallel requests really run in parallel.
+const mockOpts = { step: 1, pad: Number(process.env.PAD ?? 400), density: Number(process.env.DENSITY || 1), noise: Number(process.env.NOISE || 0) };
+const proc = spawn('python3', [path.join(here, '..', 'mock_splunkd.py'), '0', '--fork', '--opts', JSON.stringify(mockOpts),
+  '--job-cap', process.env.JOB_CAP || '0', '--maxresultrows', '50000'], { stdio: ['ignore', 'pipe', 'inherit'] });
 const origin = await new Promise((resolve) => proc.stdout.on('data', (d) => {
   const m = /http:\/\/[\d.]+:\d+/.exec(String(d));
   if (m) resolve(m[0]);
 }));
-await fetch(origin + '/_mock?' + new URLSearchParams({ reset: 1, maxresultrows: 50000, job_cap: process.env.JOB_CAP || 0, opts: JSON.stringify({ step: 1, pad: PAD, density: DENSITY }) }));
 
 function rendererRssMB() {
   // Largest chromium renderer process (the page).

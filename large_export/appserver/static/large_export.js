@@ -33,7 +33,7 @@
 })(typeof self !== 'undefined' ? self : this, function () {
   'use strict';
 
-  var VERSION = '1.0.0';
+  var VERSION = '1.1.0';
   var CHECKPOINT_VERSION = 2;
   var CHECKPOINT_KEY = 'large_export:checkpoint:v2';
   var INTERNAL_KEEP = { _time: true, _raw: true };
@@ -108,11 +108,14 @@
     return name.charAt(0) === '_' && !INTERNAL_KEEP[name];
   }
 
+  var CSV_SPECIAL = /[",\r\n]|^\s|\s$/;
+  var NON_ASCII = /[^\x00-\x7f]/;
+
   function csvCell(v) {
     if (v === null || v === undefined) return '';
     if (Array.isArray(v)) v = v.join('\n'); // Splunk's own CSV joins multivalues with newlines
-    v = String(v);
-    if (/[",\r\n]/.test(v) || /^\s|\s$/.test(v)) return '"' + v.replace(/"/g, '""') + '"';
+    else if (typeof v !== 'string') v = String(v);
+    if (CSV_SPECIAL.test(v)) return '"' + v.replace(/"/g, '""') + '"';
     return v;
   }
 
@@ -120,6 +123,11 @@
     var out = new Array(values.length);
     for (var i = 0; i < values.length; i++) out[i] = csvCell(values[i]);
     return out.join(',') + '\n';
+  }
+
+  /** UTF-8 length of a string without encoding it when it is plain ASCII. */
+  function utf8Length(str, encoder) {
+    return NON_ASCII.test(str) ? encoder.encode(str).length : str.length;
   }
 
   function sleep(ms, signal) {
@@ -314,22 +322,25 @@
     var sink = await this.sinkFactory.open(name);
     if (this.gzip) sink = gzipSink(sink);
     this.current = { index: index, name: name, sink: sink, rows: 0, bytes: 0, header: header, buf: [], bufBytes: 0, first: null };
-    if (this.format === 'csv' && header) this._push(this.encoder.encode(csvLine(header)));
+    if (this.format === 'csv' && header) {
+      var line = csvLine(header);
+      this._push(line, utf8Length(line, this.encoder));
+    }
   };
 
-  PartManager.prototype._push = function (u8) {
+  // Lines are buffered as strings and encoded once per flush: one TextEncoder
+  // call per ~4MB instead of one per row.
+  PartManager.prototype._push = function (line, bytes) {
     var c = this.current;
-    c.buf.push(u8);
-    c.bufBytes += u8.length;
-    c.bytes += u8.length;
+    c.buf.push(line);
+    c.bufBytes += bytes;
+    c.bytes += bytes;
   };
 
   PartManager.prototype._flush = async function () {
     var c = this.current;
     if (!c || !c.bufBytes) return;
-    var merged = new Uint8Array(c.bufBytes);
-    var o = 0;
-    for (var i = 0; i < c.buf.length; i++) { merged.set(c.buf[i], o); o += c.buf[i].length; }
+    var merged = this.encoder.encode(c.buf.join(''));
     c.buf = [];
     c.bufBytes = 0;
     await withTimeout(Promise.resolve(c.sink.write(merged)), this.ioTimeout, 'Writing to ' + c.name);
@@ -395,24 +406,28 @@
       }
     }
     var map = cols.map(function (c) { return idx.hasOwnProperty(c) ? idx[c] : -1; });
+    var isCsv = this.format === 'csv';
+    var n = map.length;
+    var keys = isCsv ? null : cols.map(function (c) { return JSON.stringify(c) + ':'; });
+    var encoder = this.encoder;
+    var cells = new Array(n);
 
     for (var r = 0; r < rows.length; r++) {
       var row = rows[r];
       var line;
-      if (this.format === 'csv') {
-        var vals = new Array(map.length);
-        for (var k = 0; k < map.length; k++) vals[k] = map[k] < 0 ? null : row[map[k]];
-        line = csvLine(vals);
+      if (isCsv) {
+        for (var k = 0; k < n; k++) cells[k] = map[k] < 0 ? '' : csvCell(row[map[k]]);
+        line = cells.join(',') + '\n';
       } else {
-        var obj = {};
-        for (var j = 0; j < map.length; j++) {
+        line = '';
+        for (var j = 0; j < n; j++) {
           if (map[j] < 0) continue;
           var v = row[map[j]];
-          if (v !== null && v !== undefined) obj[cols[j]] = v;
+          if (v !== null && v !== undefined) line += (line ? ',' : '') + keys[j] + JSON.stringify(v);
         }
-        line = JSON.stringify(obj) + '\n';
+        line = '{' + line + '}\n';
       }
-      var bytes = this.encoder.encode(line);
+      var bytes = NON_ASCII.test(line) ? encoder.encode(line) : line;
       var c = this.current;
       if (c && c.rows > 0 && ((this.maxRows && c.rows >= this.maxRows) || (this.maxBytes && c.bytes + bytes.length > this.maxBytes))) {
         await this.close(posAt(r));
@@ -421,7 +436,7 @@
       if (!this.current) await this._open(this.format === 'csv' ? cols.slice() : null);
       c = this.current;
       if (!c.first) c.first = posAt(r);
-      this._push(bytes);
+      this._push(line, bytes.length);
       c.rows++;
       this.uncommittedRows++;
       if (c.bufBytes >= 4 * 1024 * 1024) await this._flush();
@@ -581,6 +596,7 @@
     minSliceSec: 60,
     parallel: 2,
     pageSize: 50000,
+    pageParallel: 3,
     maxCount: 5000000,
     format: 'csv',
     gzip: true,
@@ -601,6 +617,7 @@
     out.prefix = String(out.prefix).replace(/[^A-Za-z0-9._-]+/g, '_');
     out.parallel = Math.max(1, Math.min(8, out.parallel | 0));
     out.pageSize = Math.max(1, out.pageSize | 0);
+    out.pageParallel = Math.max(1, Math.min(6, out.pageParallel | 0));
     return out;
   }
 
@@ -791,6 +808,13 @@
       inflight.set(slice, p);
     }
 
+    var pages = new Map(); // offset -> promise of a results page of the current job
+    function requestPage(sid, offset) {
+      var p = retry(function () { return api.fetchPage(sid, offset, cfg2.pageSize, cfg2.fieldList, signal); }, rOpts);
+      p.catch(function () {});
+      return p;
+    }
+
     function sliceLabel(s) {
       if (s.existingSid) return 'job ' + s.existingSid;
       return 'slice ' + (state.slicesDone + 1) + ' [' + new Date(s.earliest * 1000).toISOString() + ' .. ' + new Date(s.latest * 1000).toISOString() + ')';
@@ -834,12 +858,26 @@
         var offset = skip;
         var recoveries = 0;
         cursor = { offset: offset, sid: res.sid };
+        // Result pages are requested ahead (up to pageParallel in flight) and
+        // consumed in order. The step between requests is the size of the
+        // pages actually received, since the server may cap `count`.
+        var pageLen = 0;
+        pages.clear();
         while (offset < total) {
           checkAbort();
+          if (!pages.has(offset)) { pages.clear(); pages.set(offset, requestPage(res.sid, offset)); }
+          for (var a = 1; pageLen && a < cfg2.pageParallel; a++) {
+            var ahead = offset + a * pageLen;
+            if (ahead >= total) break;
+            if (!pages.has(ahead)) pages.set(ahead, requestPage(res.sid, ahead));
+          }
           var page;
           try {
-            page = await retry(function () { return api.fetchPage(res.sid, offset, cfg2.pageSize, cfg2.fieldList, signal); }, rOpts);
+            var pending = pages.get(offset);
+            pages.delete(offset);
+            page = await pending;
           } catch (e) {
+            pages.clear();
             // The job disappeared (TTL expiry, deleted by an admin, search head
             // restart). Re-run the slice and carry on from the same row.
             if (e.status !== 404 || !res.owned || recoveries >= 3) throw e;
@@ -856,6 +894,7 @@
             warn(label + ': Splunk returned no rows at offset ' + offset + ' of ' + total + '; continuing with next slice');
             break;
           }
+          if (page.rows.length !== pageLen) { pageLen = page.rows.length; pages.clear(); }
           var base = offset;
           var sid = res.sid;
           inAddPage = true;
@@ -866,6 +905,7 @@
           cursor = { offset: offset, sid: res.sid };
           emitProgress({ phase: 'downloading', sliceRows: offset, sliceTotal: total });
         }
+        pages.clear();
         if (res.owned) api.deleteJob(res.sid).catch(function () {});
         win.shift();
         state.slicesDone++;
@@ -952,6 +992,7 @@
     '      <label>Split every N MB/GB<input name="maxBytes" value="1GB"></label>',
     '      <label>Split every N rows<input name="maxRows" value="0"></label>',
     '      <label>Rows per request<input name="pageSize" type="number" min="1" value="50000"></label>',
+    '      <label>Requests in flight<input name="pageParallel" type="number" min="1" max="6" value="3"></label>',
     '      <label>File name prefix<input name="prefix" value=""></label>',
     '    </div>',
     '    <label class="lx-block">Fields (optional, comma-separated: fixes the column order and drops everything else)<input name="fieldList" placeholder="_time, host, source, _raw"></label>',
@@ -1044,6 +1085,7 @@
         maxBytes: parseSize(field('maxBytes').value),
         maxRows: parseInt(field('maxRows').value, 10) || 0,
         pageSize: parseInt(field('pageSize').value, 10) || 50000,
+        pageParallel: parseInt(field('pageParallel').value, 10) || 3,
         prefix: field('prefix').value.trim() || undefined,
         fieldList: field('fieldList').value.split(',').map(function (s) { return s.trim(); }).filter(Boolean)
       };

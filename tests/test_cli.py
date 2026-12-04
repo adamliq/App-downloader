@@ -171,6 +171,18 @@ class UnitTest(unittest.TestCase):
         self.assertEqual(splunk_export.normalize_search('index=a'), 'search index=a')
         self.assertEqual(splunk_export.normalize_search('| tstats count'), '| tstats count')
 
+    def test_csv_line_round_trips(self):
+        import random
+        rnd = random.Random(7)
+        alphabet = ['a', 'Z', '0', ' ', ',', '"', '\n', '\r', '\t', "'", '=', '\u00e9', '\U0001F600', '\\', ';']
+        rows = [[''], ['', ''], [' x '], ['"'], ['a,b', 'c"d', 'e\r\nf'], [None, 5, 1.5, ['m1', 'm2'], []]]
+        for _ in range(3000):
+            rows.append([''.join(rnd.choice(alphabet) for _ in range(rnd.randint(0, 12))) for _ in range(rnd.randint(1, 6))])
+        text = ''.join(splunk_export.csv_line(r) for r in rows)
+        parsed = list(csv.reader(io.StringIO(text, newline='')))
+        want = [['' if v is None else '\n'.join(v) if isinstance(v, list) else str(v) for v in r] for r in rows]
+        self.assertEqual(parsed, want)
+
     def test_json_stream_concatenated(self):
         data = b'{"a":1}{"b":2}\n {"c":[1,2]}\n'
         got = list(splunk_export.iter_json_stream(io.BytesIO(data), chunk_size=3))

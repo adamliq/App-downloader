@@ -13,7 +13,7 @@ node tests/stress/volume_browser.mjs 5000000 jsonl 1   # rows, csv|jsonl, gzip 1
 
 ## Results
 
-### Fault injection and edge cases: 14 scenarios × 5 seeds, 70/70 pass
+### Fault injection and edge cases: 14 scenarios × 5 seeds, 70/70 pass (re-run after the optimisation pass)
 
 | Scenario | What it throws at the app | Result |
 |---|---|---|
@@ -39,7 +39,7 @@ node tests/stress/volume_browser.mjs 5000000 jsonl 1   # rows, csv|jsonl, gzip 1
 | 2M rows CSV, **no gzip** | 994 MB written to disk | 32 s | 62k rows/s | 27–68 MB | n/a | 2,000,000 exact |
 | 5M rows JSONL, gzip (final code) | 2.7 GB → 88 MB | 84 s | 60k rows/s | 21–96 MB | **31 MB → 27 MB** (first vs last quarter), max 36 MB | 5,000,000 exact |
 
-Memory does not grow with export size: the live heap after garbage collection is flat (no leak), and peaks are short-lived page buffers (one 50,000-row results page). Throughput here is limited by the Python mock, which generates about 30 MB/s of JSON. Against real Splunk, expect search time and network to dominate instead.
+Memory does not grow with export size: the live heap after garbage collection is flat (no leak), and peaks are short-lived page buffers (one 50,000-row results page). These four runs predate the optimisation pass (see below) and were limited by the single-process Python mock, which generates about 30 MB/s of JSON. Against real Splunk, expect search time and network to dominate instead.
 
 ## Scale test: 5 days at 23M events/day
 
@@ -49,12 +49,12 @@ Memory does not grow with export size: the live heap after garbage collection is
 |---|---|
 | Rows exported | **114,912,000**, verified in the browser: 0 missing, 0 duplicated |
 | Slices / search jobs | 480 slices (5 × 96), 0 truncated, 0 warnings |
-| Data | **40.0 GB** uncompressed CSV in **41 files** (40 × 1 GB + remainder) |
-| Time | 29.2 min including the pause, ~65,600 rows/s (limited by the Python mock) |
-| Pause / resume | Paused at 57.5M rows; the banner offered resume with 21 files saved; finished exactly |
-| Browser memory | Live JS heap after GC 28 MB at start, 28 MB at end (max 29 MB); peak heap 123 MB; renderer RSS max 459 MB |
+| Data | **40.0 GB** uncompressed CSV in **40 files** |
+| Time | **18.8 min** including the pause, ~101,600 rows/s (before the optimisation pass: 29.2 min, 65,600 rows/s) |
+| Pause / resume | Paused at 57.5M rows; the banner offered resume with 20 files saved; finished exactly |
+| Browser memory | Live JS heap after GC 76 MB in the first quarter, 70 MB in the last (max 110 MB); peak heap 265 MB; renderer RSS max 566 MB |
 
-Memory stayed flat for the whole 40 GB. A 1-hour pilot with 1-hour slices showed the other path: those slices (~958k events) hit the 300k cap and were split automatically to 15 minutes. That works, but it re-runs searches, so 15m is the recommended starting slice for this volume (see [SIZING.md](SIZING.md)).
+Memory stayed flat for the whole 40 GB. It is higher than before the optimisation pass (28 MB live, 123 MB peak) because up to three result pages are now held at once. A 1-hour pilot with 1-hour slices showed the other path: those slices (~958k events) hit the 300k cap and were split automatically to 15 minutes. That works, but it re-runs searches, so 15m is the recommended starting slice for this volume (see [SIZING.md](SIZING.md)).
 
 Reproduce:
 
@@ -99,7 +99,7 @@ Note on #4: the stall itself came from the test setup. Playwright's default brow
 
 | | |
 |---|---|
-| Time | **9 min 6 s**, ~210,500 rows/s (the progress ETA was right to within seconds) |
+| Time | **6 min 53 s**, ~278,300 rows/s (before the optimisation pass: 9 min 6 s, 210,500 rows/s) |
 | Output | 40.0 GB uncompressed → 395 MB on disk (mock data is very compressible), 480 files |
 | Check | `verify` OK; every one of the 114,912,000 rows present exactly once |
 
@@ -110,3 +110,37 @@ Note on #4: the stall itself came from the test setup. Playwright's default brow
 3. **`--sid` would silently export 0 rows from real Splunk.** A helper forced `output_mode=json`, overriding the `json_rows` the paging code asked for, and an empty page ended the export "successfully". *Fix:* the requested format is kept, and an unexpected format or an early empty page is now an error.
 4. **`estimate` undercounted files**: it ignored that every slice writes its own files. Fixed: it predicted 24 against an actual 24.
 
+## Optimisation pass
+
+Both tools were profiled with client-only benchmarks (`tests/bench/`, no server in the loop) on more realistic data: ~350-byte events with a random 96-character token each, so gzip gets about 14× instead of the 100× of the plain mock data. Then every suite above was re-run.
+
+### What changed
+
+| Tool | Change | Effect |
+|---|---|---|
+| CLI | CSV/JSON row formatting rewritten: no `csv` module or per-cell function calls, one set comparison per row for the schema check, rows handed to gzip in 256 KB batches | Writer 1.8× faster |
+| CLI | New `--gzip-level` (default still 6) | Level 1: about 15% faster, files about 15% larger |
+| App | Rows are buffered as text and encoded once per 4 MB, instead of one `TextEncoder` call and one array per row | Writer 1.6–1.9× faster uncompressed, 1.1–1.3× with gzip (the browser's gzip is now the larger share) |
+| App | Up to 3 result pages of a job are requested at once and written in order (new **Requests in flight** setting). Adapts if the server returns smaller pages than asked for. | Download no longer waits on one request at a time |
+
+### Measured
+
+| | Before | After |
+|---|---|---|
+| CLI, one worker, client only: CSV | 101,600 rows/s | 185,700 rows/s |
+| CLI, one worker, client only: CSV + gzip | 83,000 rows/s | 145,200 rows/s |
+| CLI, one worker, client only: JSONL + gzip | 105,000 rows/s | 123,000 rows/s |
+| CLI, 115M rows, 4 workers, forking mock | 9 min 6 s (210k rows/s) | **6 min 53 s (278k rows/s)** |
+| App, 9.6M rows CSV + gzip in Chromium, forking mock, realistic data | 157 s (61k rows/s) | **102 s (94k rows/s)** |
+| App, 115M rows with pause/resume | 29.2 min (66k rows/s) | **18.8 min (102k rows/s)** |
+
+The app's 115M "before" run used the single-process mock, so part of that gain is the test server. The 9.6M row is the like-for-like comparison (same mock, same data): +54%.
+
+The cost in the app is memory: the live heap went from about 28 MB to about 75 MB and the peak from 123 MB to 265 MB, because pages wait in memory to be written in order. It does not grow with export size. Set **Requests in flight** to 1 to get the old behaviour.
+
+These numbers say how fast the tools are when the server is not the limit. Against real Splunk, search time and the network will usually decide the total.
+
+### Found while re-testing
+
+- The `vanishing-jobs` scenario could pass or fail on luck: with a 5% fault rate, about one seed in twenty injected no fault at all, and the scenario then failed for lack of a warning. The mock now always injects the first one.
+- No correctness problems in either tool: 70/70 engine scenarios, 8/8 CLI scenarios, both 115M runs exact.
