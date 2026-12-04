@@ -36,7 +36,7 @@ If you don't need `_raw`, end the search with `| fields _time host source <the f
 | Split every | `1GB` | About 30–110 files for this volume; each opens comfortably in most tools |
 | Rows per request | `50000` | Splunk's default `maxresultrows`; larger values are silently capped |
 | Requests in flight | `3` (default) | Result pages of a job downloaded at once. Each one is held in memory until written, so lower it to 1–2 for very wide events (several KB per row). |
-| Browser | **Chrome or Edge**, "Choose folder & start" | Streams to disk with flat memory. The download-per-file fallback holds each file in memory, so don't use it at this volume. |
+| Browser | **Edge or Chrome**, "Choose folder & start" | Streams to disk with flat memory. The download-per-file fallback holds each file in memory, so don't use it at this volume. In Edge, add the Splunk site to *Never put these sites to sleep* for a run of several hours. |
 
 That's 480 search jobs (5 days × 96 slices), each paged in about 5 requests of 50,000 rows (up to 3 at a time), so roughly 2,400 result requests in total.
 
@@ -47,7 +47,7 @@ On real Splunk the time is dominated by **how fast your stack runs each 15-minut
 1. Export **one hour** with the settings above (4 slices, ~958k events).
 2. Multiply that time by **120** (5 days × 24 h).
 
-For example, a pilot hour that takes 1 minute means about 2 hours for the full run. Keep the tab open (a background tab is fine). If the laptop sleeps or the network drops, the app retries, and if it stops you can **Resume** into the same folder. It keeps every finished file and continues where it left off.
+For example, a pilot hour that takes 1 minute means about 2 hours for the full run. Keep the tab open (a background tab is fine; the export runs in a worker). If the laptop sleeps or the network drops, the app retries, and if it stops you can **Resume** into the same folder. It keeps every finished file and continues where it left off.
 
 ## Before the big run
 

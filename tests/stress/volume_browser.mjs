@@ -66,6 +66,27 @@ try {
   });
   const cdp = await page.context().newCDPSession(page);
   await cdp.send('Performance.enable');
+  // The export runs in a worker with its own heap; reach it through the page's CDP session.
+  const workerSessions = new Set();
+  const waiting = new Map();
+  let msgId = 0;
+  cdp.on('Target.attachedToTarget', (e) => { if (e.targetInfo.type === 'worker') workerSessions.add(e.sessionId); });
+  cdp.on('Target.detachedFromTarget', (e) => workerSessions.delete(e.sessionId));
+  cdp.on('Target.receivedMessageFromTarget', (e) => {
+    const m = JSON.parse(e.message);
+    const w = waiting.get(m.id);
+    if (w) { waiting.delete(m.id); w(m.result || null); }
+  });
+  await cdp.send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: false });
+  const workerSend = (method) => new Promise((resolve) => {
+    const sessionId = [...workerSessions].at(-1);
+    if (!sessionId) return resolve(null);
+    const id = ++msgId;
+    waiting.set(id, resolve);
+    cdp.send('Target.sendMessageToTarget', { sessionId, message: JSON.stringify({ id, method, params: {} }) }).catch(() => resolve(null));
+    setTimeout(() => { waiting.delete(id); resolve(null); }, 5000);
+  });
+  const workerHeap = async () => ((await workerSend('Runtime.getHeapUsage')) || {}).usedSize / 1048576 || 0;
   await page.goto(origin.replace('127.0.0.1', 'localhost') + '/en-US/app/large_export/large_export');
   await page.fill('textarea[name=search]', 'index=main');
   await page.fill('input[name=earliest]', String(NOW - SECONDS));
@@ -91,8 +112,12 @@ try {
     const heap = metrics.find((m) => m.name === 'JSHeapUsedSize').value / 1048576;
     const status = await page.textContent('.lx-stats');
     const log = await page.textContent('.lx-log');
-    samples.push({ t: (Date.now() - t0) / 1000, heapMB: heapPre, liveHeapMB: heap, rssMB: rendererRssMB(), status });
-    process.stderr.write(`\r${samples.at(-1).t.toFixed(0)}s heap=${heap.toFixed(0)}MB rss=${samples.at(-1).rssMB.toFixed(0)}MB  ${status}        `);
+    // The export runs in a worker, whose heap is separate from the page's.
+    const workerHeapMB = await workerHeap();
+    await workerSend('HeapProfiler.collectGarbage');
+    const workerLiveMB = await workerHeap();
+    samples.push({ t: (Date.now() - t0) / 1000, heapMB: heapPre, liveHeapMB: heap, workerHeapMB, workerLiveMB, rssMB: rendererRssMB(), status });
+    process.stderr.write(`\r${samples.at(-1).t.toFixed(0)}s heap=${heap.toFixed(0)}MB worker=${workerLiveMB.toFixed(0)}MB rss=${samples.at(-1).rssMB.toFixed(0)}MB  ${status}        `);
     if (/Done:/.test(log)) done = true;
     if (/ERROR|error/.test(log) && !done) throw new Error('export error: ' + log.split('\n').slice(-5).join(' | '));
     if (Date.now() - t0 > 150 * 60 * 1000) throw new Error('timeout');
@@ -169,7 +194,17 @@ try {
     MBperSec: +(check.uncompressed / 2 ** 20 / secs).toFixed(1),
     files: check.files, maxPartMB: +(check.maxPart / 2 ** 20).toFixed(1),
     heapMB: { min: Math.round(Math.min(...heaps)), max: Math.round(Math.max(...heaps)), last: Math.round(heaps.at(-1)) },
-    rendererRssMB: { max: Math.round(Math.max(...rss)) },
+    workerHeapMB: (() => {
+      const w = samples.map((s) => s.workerHeapMB).filter((v) => v > 0);
+      if (!w.length) return null;
+      const q = Math.max(1, w.length >> 2);
+      const avg = (a) => Math.round(a.reduce((x, y) => x + y, 0) / a.length);
+      const live = samples.map((s) => s.workerLiveMB).filter((v) => v > 0);
+      return { min: Math.round(Math.min(...w)), max: Math.round(Math.max(...w)),
+        liveAfterGc: { firstQuarterAvg: avg(live.slice(0, q)), lastQuarterAvg: avg(live.slice(-q)), max: Math.round(Math.max(...live)) } };
+    })(),
+    inWorker: /Running in a background worker/.test(fullLog),
+    rendererRssMB: { max: Math.round(Math.max(...rss)), firstQuarterMax: Math.round(Math.max(...rss.slice(0, Math.max(1, rss.length >> 2)))), lastQuarterMax: Math.round(Math.max(...rss.slice(-Math.max(1, rss.length >> 2)))) },
     liveHeapAfterGcMB: (() => {
       const live = samples.map((s) => s.liveHeapMB);
       const q = Math.max(1, live.length >> 2);

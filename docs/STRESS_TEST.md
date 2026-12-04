@@ -49,12 +49,12 @@ Memory does not grow with export size: the live heap after garbage collection is
 |---|---|
 | Rows exported | **114,912,000**, verified in the browser: 0 missing, 0 duplicated |
 | Slices / search jobs | 480 slices (5 × 96), 0 truncated, 0 warnings |
-| Data | **40.0 GB** uncompressed CSV in **40 files** |
-| Time | **18.8 min** including the pause, ~101,600 rows/s (before the optimisation pass: 29.2 min, 65,600 rows/s) |
-| Pause / resume | Paused at 57.5M rows; the banner offered resume with 20 files saved; finished exactly |
-| Browser memory | Live JS heap after GC 76 MB in the first quarter, 70 MB in the last (max 110 MB); peak heap 265 MB; renderer RSS max 566 MB |
+| Data | **40.0 GB** uncompressed CSV in **41 files** |
+| Time | **18.0 min** including the pause, ~106,600 rows/s (before the optimisation pass: 29.2 min, 65,600 rows/s) |
+| Pause / resume | Paused at 57.5M rows; the banner offered resume with 21 files saved; resumed into the remembered folder and finished exactly |
+| Browser memory | Export worker: live heap after GC 61 MB in the first quarter, 67 MB in the last (max 109 MB), peak 247 MB. Page heap 2 MB. Renderer RSS 448 MB in the first quarter, 450 MB in the last. |
 
-Memory stayed flat for the whole 40 GB. It is higher than before the optimisation pass (28 MB live, 123 MB peak) because up to three result pages are now held at once. A 1-hour pilot with 1-hour slices showed the other path: those slices (~958k events) hit the 300k cap and were split automatically to 15 minutes. That works, but it re-runs searches, so 15m is the recommended starting slice for this volume (see [SIZING.md](SIZING.md)).
+Memory stayed flat for the whole 40 GB. It is higher than before the optimisation pass (28 MB live, 123 MB peak) because up to three result pages are now held at once. This is the latest run, with the export in a background worker (see the Edge section below). A 1-hour pilot with 1-hour slices showed the other path: those slices (~958k events) hit the 300k cap and were split automatically to 15 minutes. That works, but it re-runs searches, so 15m is the recommended starting slice for this volume (see [SIZING.md](SIZING.md)).
 
 Reproduce:
 
@@ -132,7 +132,7 @@ Both tools were profiled with client-only benchmarks (`tests/bench/`, no server 
 | CLI, one worker, client only: JSONL + gzip | 105,000 rows/s | 123,000 rows/s |
 | CLI, 115M rows, 4 workers, forking mock | 9 min 6 s (210k rows/s) | **6 min 53 s (278k rows/s)** |
 | App, 9.6M rows CSV + gzip in Chromium, forking mock, realistic data | 157 s (61k rows/s) | **102 s (94k rows/s)** |
-| App, 115M rows with pause/resume | 29.2 min (66k rows/s) | **18.8 min (102k rows/s)** |
+| App, 115M rows with pause/resume | 29.2 min (66k rows/s) | **18.8 min (102k rows/s)**; 18.0 min with the worker |
 
 The app's 115M "before" run used the single-process mock, so part of that gain is the test server. The 9.6M row is the like-for-like comparison (same mock, same data): +54%.
 
@@ -144,3 +144,20 @@ These numbers say how fast the tools are when the server is not the limit. Again
 
 - The `vanishing-jobs` scenario could pass or fail on luck: with a 5% fault rate, about one seed in twenty injected no fault at all, and the scenario then failed for lack of a warning. The mock now always injects the first one.
 - No correctness problems in either tool: 70/70 engine scenarios, 8/8 CLI scenarios, both 115M runs exact.
+
+## Edge (Chromium) changes
+
+Made for long exports in Microsoft Edge. Tested in headless Chromium, the engine Edge is built on, **not in Edge itself**.
+
+| Change | Why | How it was checked |
+|---|---|---|
+| The export runs in a background worker. The page falls back to running it itself if a worker cannot start. | The page stays responsive; a worker is throttled less than a background tab. | End-to-end test asserts the worker is used in folder and download mode. 9.6M and 115M-row runs exact, with pause and resume. |
+| A Web Lock is held while exporting. | Marks the tab as busy, which Chromium's tab freezing respects, and stops a second tab from running an export on the same checkpoint. | End-to-end test: a second tab is refused, before it can touch the running export's checkpoint or jobs. |
+| A screen wake lock is held while the tab is visible. | Stops the computer idling to sleep mid-export. | Not checked automatically (headless has no screen). |
+| The folder is remembered, so Resume does not ask for it again. | Fewer steps, and no chance of resuming into the wrong folder. | End-to-end test: pause, reload, resume with the folder picker disabled; every row present. |
+| A test file is written and removed before the export starts. | A read-only or blocked folder fails at once instead of part-way through. | End-to-end and volume runs leave no test file behind. |
+| Clear message when the browser refuses folder access. | Managed Edge can disable it by policy; Downloads, Documents and Desktop themselves are refused. | End-to-end test with a picker that throws `SecurityError`. |
+
+115M-row run with these changes: 18.0 min, 106,600 rows/s, every row verified; worker memory flat (table above).
+
+Not verified: that Edge's sleeping tabs feature leaves the tab alone. The lock and the worker are what Chromium documents as keeping a tab active, but only a run in Edge with the tab in the background for an hour or more will show it. The on-page hint tells users how to exempt the site. Also unverified: whether a real Splunk Web page allows the worker to start (if not, the app runs on the page as before and says so in the log).

@@ -21,3 +21,4 @@
 .lx-log:empty { display: none; }
 .lx-log-warn { color: #a36200; }
 .lx-log-error { color: #c62828; font-weight: 600; }
+.lx-hint { color: #5c6773; font-size: 12px; margin: 8px 0; }

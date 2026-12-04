@@ -19,7 +19,7 @@ See [docs/RESEARCH.md](docs/RESEARCH.md) for the problem analysis and the other 
 
 ### Install
 ```bash
-./tools/package_app.sh          # -> dist/large_export-1.1.0.tgz
+./tools/package_app.sh          # -> dist/large_export-1.2.0.tgz
 ```
 - **Splunk Cloud**: Apps → Manage Apps → *Upload App* (private app). It goes through automated vetting. The app has no Python, no REST handlers, no inputs and no outbound connections, only a Simple XML dashboard with a JS/CSS file.
 - **Splunk Enterprise**: Apps → Install app from file, or untar into `$SPLUNK_HOME/etc/apps/`.
@@ -30,7 +30,9 @@ Open **Large Export** from the app menu.
 1. Enter the SPL, the time range and a **slice size**. Each slice runs as its own search job. Pick a size where a slice returns well under a few million rows (e.g. `15m` to `1h` for busy indexes).
 2. Pick the output: CSV or JSON Lines, gzip, split every *N* GB and/or *N* rows, an optional fixed field list.
 3. Click **Choose folder & start** (Chrome/Edge). Files stream straight to disk, so memory stays flat even for very large exports. In other browsers, **Start (download parts)** downloads each part as it completes (each part is held in memory first, so keep parts ≤ 250MB).
-4. **Pause** at any time. A **Resume** banner shows up on the page, even after a reload. Point it at the same folder.
+4. **Pause** at any time. A **Resume** banner shows up on the page, even after a reload. It continues in the same folder; Edge may ask you to allow access again.
+
+**Edge notes.** The tab can be in the background, but must stay open. If Edge puts it to sleep anyway, add the Splunk site under Settings → System and performance → *Never put these sites to sleep*. Choose or create a normal folder: Edge refuses Downloads, Documents and Desktop themselves. On a managed computer where folder access is disabled by policy, the app says so and **Start (download parts)** still works. Only one tab per Splunk site can export at a time.
 
 Or switch to **Results of an existing job (SID)** to page out a job you already ran.
 
@@ -42,6 +44,7 @@ Output: `prefix_part00001.csv.gz`, `prefix_part00002.csv.gz`, … plus `prefix_m
 - **Retries** with exponential backoff on network errors, 5xx and 429.
 - **Clean-up.** Each slice's job is deleted as soon as it has been downloaded, which frees your disk quota. Jobs from the "existing SID" mode are never deleted.
 - **Schema safety.** A CSV file's header never changes. New fields start a new file. Internal fields (`_bkt`, `_cd`, `_si`, …) are dropped by default.
+- **Background worker.** The export runs off the page's main thread, so the page stays responsive and a background tab is throttled less. While it runs, the app holds a lock that marks the tab as busy and a wake lock that stops the computer idling to sleep while the tab is visible.
 - **Warnings** when the SPL looks transforming (`stats`, `sort`, `dedup`, …), because time slicing would compute those per slice.
 
 Searches run as the logged-in user, so normal role permissions and quotas apply.

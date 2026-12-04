@@ -29,11 +29,12 @@
   } else {
     root.LargeExport = core;
     if (typeof document !== 'undefined') core.autoMount();
+    else if (typeof importScripts === 'function') core.workerMain(root); // loaded as the export worker
   }
 })(typeof self !== 'undefined' ? self : this, function () {
   'use strict';
 
-  var VERSION = '1.1.0';
+  var VERSION = '1.2.0';
   var CHECKPOINT_VERSION = 2;
   var CHECKPOINT_KEY = 'large_export:checkpoint:v2';
   var INTERNAL_KEEP = { _time: true, _raw: true };
@@ -241,8 +242,8 @@
     };
   }
 
-  /** Fallback: buffers each part in memory as a Blob and downloads it on close. */
-  function downloadSinkFactory(doc) {
+  /** Buffers each part in memory and hands it over as a Blob when it is complete. */
+  function blobSinkFactory(onBlob) {
     return {
       kind: 'download',
       open: async function (name) {
@@ -252,19 +253,28 @@
           close: function () {
             var blob = new Blob(chunks, { type: 'application/octet-stream' });
             chunks = [];
-            var url = URL.createObjectURL(blob);
-            var a = doc.createElement('a');
-            a.href = url;
-            a.download = name;
-            a.style.display = 'none';
-            doc.body.appendChild(a);
-            a.click();
-            setTimeout(function () { URL.revokeObjectURL(url); a.remove(); }, 120000);
+            return onBlob(name, blob);
           },
           abort: function () { chunks = []; }
         };
       }
     };
+  }
+
+  function saveBlob(doc, name, blob) {
+    var url = URL.createObjectURL(blob);
+    var a = doc.createElement('a');
+    a.href = url;
+    a.download = name;
+    a.style.display = 'none';
+    doc.body.appendChild(a);
+    a.click();
+    setTimeout(function () { URL.revokeObjectURL(url); a.remove(); }, 120000);
+  }
+
+  /** Fallback: each part is held in memory and downloaded when it is complete. */
+  function downloadSinkFactory(doc) {
+    return blobSinkFactory(function (name, blob) { saveBlob(doc, name, blob); });
   }
 
   /** In-memory sink, used by tests. */
@@ -453,11 +463,16 @@
     return m ? decodeURIComponent(m[1]) : null;
   }
 
+  function csrfToken(doc) {
+    return readCookie(doc, /splunkweb_csrf_token_\d+=([^;]+)/);
+  }
+
   function SplunkWebApi(opts) {
     this.base = opts.base;                 // e.g. "/en-US" (whatever precedes /app/ in the URL)
     this.app = opts.app || 'search';       // namespace for macros/lookups
     this.owner = opts.owner || '-';
     this.doc = opts.document;
+    this.formKey = opts.formKey;           // optional function; used in a worker, which has no cookies
     this.fetch = opts.fetch || fetch.bind(typeof window !== 'undefined' ? window : globalThis);
     this.pollMs = opts.pollMs || 1000;
     this.retryDelayMs = opts.retryDelayMs;
@@ -471,7 +486,7 @@
 
   SplunkWebApi.prototype.request = async function (method, path, query, body, signal) {
     var headers = { 'X-Requested-With': 'XMLHttpRequest', 'Accept': 'application/json' };
-    var formKey = this.doc ? readCookie(this.doc, /splunkweb_csrf_token_\d+=([^;]+)/) : null;
+    var formKey = this.formKey ? this.formKey() : (this.doc ? csrfToken(this.doc) : null);
     if (formKey) headers['X-Splunk-Form-Key'] = formKey;
     var init = { method: method, headers: headers, credentials: 'same-origin', signal: signal };
     if (body) {
@@ -961,6 +976,226 @@
   }
 
   // ------------------------------------------------------------------
+  // Background worker
+  //
+  // The export runs in a dedicated worker when the browser allows it. The
+  // page stays responsive, and Chromium browsers (Edge, Chrome) throttle a
+  // worker's timers far less than a background tab's. The page keeps the
+  // parts only it can do: the form, the checkpoint (localStorage), file
+  // downloads and the CSRF cookie.
+  // ------------------------------------------------------------------
+
+  /** Worker side: runs when this file is loaded as a worker script. */
+  function workerMain(scope) {
+    var controller = null;
+    var formKey = null;
+    function post(m) { scope.postMessage(m); }
+    scope.onmessage = function (ev) {
+      var m = ev.data || {};
+      if (m.type === 'formKey') { formKey = m.formKey; return; }
+      if (m.type === 'abort') { if (controller) controller.abort(); return; }
+      if (m.type !== 'run' || controller) return;
+      formKey = m.api.formKey;
+      controller = new AbortController();
+      var sinkFactory = m.dir ? directorySinkFactory(m.dir) : blobSinkFactory(function (name, blob) { post({ type: 'file', name: name, blob: blob }); });
+      runExport({
+        api: new SplunkWebApi({ base: m.api.base, app: m.api.app, formKey: function () { return formKey; } }),
+        sinkFactory: sinkFactory, config: m.config, resumeFrom: m.resumeFrom, signal: controller.signal,
+        checkpoints: {
+          load: function () { return null; },
+          save: function (state) { post({ type: 'checkpoint', state: state }); },
+          clear: function () { post({ type: 'checkpoint', state: null }); }
+        },
+        log: function (level, msg) { post({ type: 'log', level: level, msg: msg }); },
+        onProgress: function (p) { post({ type: 'progress', p: p }); }
+      }).then(
+        function (manifest) { post({ type: 'done', manifest: manifest }); },
+        function (e) { post({ type: 'failed', message: (e && e.message) || String(e), aborted: isAbort(e) }); }
+      );
+    };
+    post({ type: 'ready' });
+  }
+
+  /** Page side: start the worker; resolves with null if it cannot be used. */
+  function startWorker(win, url) {
+    return new Promise(function (resolve) {
+      var worker;
+      var timer = null;
+      function finish(w) {
+        clearTimeout(timer);
+        if (!w && worker) { try { worker.terminate(); } catch (ignore) { /* noop */ } }
+        resolve(w);
+      }
+      try { worker = new win.Worker(url); } catch (e) { return resolve(null); }
+      timer = setTimeout(function () { finish(null); }, 8000);
+      worker.onerror = function (e) { if (e && e.preventDefault) e.preventDefault(); finish(null); };
+      worker.onmessage = function (ev) { if (ev.data && ev.data.type === 'ready') finish(worker); };
+    });
+  }
+
+  /**
+   * Page side: run one export in `worker`. Rejects with err.notStarted = true
+   * if the job could not be handed over (then it can still run on the page).
+   * h: { checkpoints, log, onProgress, onFile(name, blob), signal, formKey() }
+   */
+  function runInWorker(worker, job, h) {
+    return new Promise(function (resolve, reject) {
+      var lastKey = job.api.formKey;
+      var keyTimer = setInterval(function () {
+        var k = h.formKey();
+        if (k !== lastKey) { lastKey = k; worker.postMessage({ type: 'formKey', formKey: k }); }
+      }, 15000);
+      var checkpointBroken = false;
+      function onAbort() { worker.postMessage({ type: 'abort' }); }
+      function finish(fn, v) {
+        clearInterval(keyTimer);
+        if (h.signal) h.signal.removeEventListener('abort', onAbort);
+        try { worker.terminate(); } catch (ignore) { /* noop */ }
+        fn(v);
+      }
+      worker.onerror = function (e) {
+        if (e && e.preventDefault) e.preventDefault();
+        finish(reject, new Error('The export worker stopped unexpectedly' + (e && e.message ? ': ' + e.message : '') + '.'));
+      };
+      worker.onmessage = function (ev) {
+        var m = ev.data || {};
+        if (m.type === 'log') h.log(m.level, m.msg);
+        else if (m.type === 'progress') h.onProgress(m.p);
+        else if (m.type === 'file') h.onFile(m.name, m.blob);
+        else if (m.type === 'checkpoint') {
+          try {
+            if (m.state) h.checkpoints.save(m.state); else h.checkpoints.clear();
+          } catch (e) {
+            if (!checkpointBroken) h.log('warn', 'Could not save the resume checkpoint (' + e.message + '). The export continues, but cannot be resumed if interrupted.');
+            checkpointBroken = true;
+          }
+        } else if (m.type === 'done') finish(resolve, m.manifest);
+        else if (m.type === 'failed') finish(reject, m.aborted ? abortError() : new Error(m.message));
+      };
+      if (h.signal) h.signal.addEventListener('abort', onAbort);
+      try {
+        worker.postMessage({ type: 'run', config: job.config, resumeFrom: job.resumeFrom, api: job.api, dir: job.dir || null });
+      } catch (e) {
+        // e.g. the folder handle cannot be passed to a worker
+        var err = new Error(e.message);
+        err.notStarted = true;
+        finish(reject, err);
+      }
+    });
+  }
+
+  // ------------------------------------------------------------------
+  // Keeping a long export alive, and folder access
+  // ------------------------------------------------------------------
+
+  /**
+   * Hold a Web Lock and a screen wake lock while an export runs.
+   * - The Web Lock marks the tab as busy (Chromium browsers do not freeze or
+   *   put to sleep a tab that holds one) and stops a second tab from running
+   *   an export against the same checkpoint.
+   * - The wake lock stops the computer from idling to sleep while the tab is
+   *   visible. It is dropped by the browser when the tab is hidden, so it is
+   *   re-acquired each time the tab becomes visible again.
+   * Resolves with { busy: true } if another tab holds the lock, otherwise
+   * with { release() }. Both locks are best effort.
+   */
+  function keepAwake(win, doc) {
+    var nav = win.navigator || {};
+    var released = false;
+    var releaseLock = null;
+    var sentinel = null;
+
+    function wake() {
+      if (released || !nav.wakeLock || doc.visibilityState !== 'visible') return;
+      nav.wakeLock.request('screen').then(function (s) {
+        if (released) s.release().catch(function () {});
+        else sentinel = s;
+      }, function () {});
+    }
+
+    function release() {
+      released = true;
+      doc.removeEventListener('visibilitychange', wake);
+      if (releaseLock) releaseLock();
+      if (sentinel) sentinel.release().catch(function () {});
+      sentinel = null;
+    }
+
+    var locked = new Promise(function (resolve) {
+      if (!nav.locks || !nav.locks.request) return resolve(true);
+      nav.locks.request('large_export:running', { ifAvailable: true }, function (lock) {
+        if (!lock) { resolve(false); return undefined; }
+        return new Promise(function (done) { releaseLock = done; resolve(true); });
+      }).catch(function () { resolve(true); });
+    });
+
+    return locked.then(function (ok) {
+      if (!ok) return { busy: true };
+      doc.addEventListener('visibilitychange', wake);
+      wake();
+      return { release: release };
+    });
+  }
+
+  /** Remembers the export folder between page loads (IndexedDB can store folder handles). */
+  function folderMemory(win) {
+    var KEY = 'folder';
+    function tx(mode, fn) {
+      return new Promise(function (resolve) {
+        try {
+          var open = win.indexedDB.open('large_export', 1);
+          open.onupgradeneeded = function () { open.result.createObjectStore('kv'); };
+          open.onerror = function () { resolve(null); };
+          open.onsuccess = function () {
+            var db = open.result;
+            try {
+              var t = db.transaction('kv', mode);
+              var req = fn(t.objectStore('kv'));
+              t.oncomplete = function () { db.close(); resolve(req && req.result !== undefined ? req.result : null); };
+              t.onerror = t.onabort = function () { db.close(); resolve(null); };
+            } catch (e) { db.close(); resolve(null); }
+          };
+        } catch (e) { resolve(null); }
+      });
+    }
+    return {
+      get: function () { return tx('readonly', function (st) { return st.get(KEY); }); },
+      set: function (handle) { return tx('readwrite', function (st) { return st.put(handle, KEY); }); },
+      clear: function () { return tx('readwrite', function (st) { return st.delete(KEY); }); }
+    };
+  }
+
+  var FOLDER_HELP = 'Pick or create a normal folder (not Downloads, Documents or Desktop themselves, or a system folder). ' +
+    'On a managed computer, folder access can be switched off by policy: ask IT to allow file editing for this Splunk site, or use "Start (download parts)".';
+
+  /** Ask for the export folder. Explains the failures Edge/Chrome users actually hit. */
+  async function chooseFolder(win) {
+    try {
+      return await win.showDirectoryPicker({ id: 'large-export', mode: 'readwrite', startIn: 'downloads' });
+    } catch (e) {
+      if (isAbort(e)) throw e; // the user closed the picker
+      throw new Error('The browser did not allow access to a folder (' + (e.name || 'error') + ': ' + e.message + '). ' + FOLDER_HELP);
+    }
+  }
+
+  /** Write and delete a tiny file, so a blocked or read-only folder fails now and not an hour in. */
+  async function checkFolderWritable(dir, ioTimeoutMs) {
+    var name = '.large_export_write_test';
+    try {
+      await withTimeout((async function () {
+        var fh = await dir.getFileHandle(name, { create: true });
+        var w = await fh.createWritable({ keepExistingData: false });
+        await w.write(new Uint8Array([111, 107, 10]));
+        await w.close();
+      })(), ioTimeoutMs || 30000, 'Writing a test file');
+    } catch (e) {
+      if (isAbort(e)) throw e;
+      throw new Error('Cannot write to the folder "' + dir.name + '" (' + e.message + '). ' + FOLDER_HELP);
+    }
+    try { await dir.removeEntry(name); } catch (ignore) { /* leaving it behind is harmless */ }
+  }
+
+  // ------------------------------------------------------------------
   // UI
   // ------------------------------------------------------------------
 
@@ -1004,6 +1239,7 @@
     '    <button class="btn lx-start-dl">Start (download parts)</button>',
     '    <button class="btn lx-stop" disabled>Pause</button>',
     '  </div>',
+    '  <div class="lx-hint">Keep this tab open while the export runs. It may be in the background, but if Edge puts tabs to sleep, add this Splunk site under Settings &gt; System and performance &gt; "Never put these sites to sleep".</div>',
     '  <div class="lx-status" hidden>',
     '    <div class="lx-bar"><div class="lx-bar-fill"></div></div>',
     '    <div class="lx-stats"></div>',
@@ -1037,6 +1273,9 @@
     var hasFolderApi = typeof win.showDirectoryPicker === 'function' && win.isSecureContext !== false;
     var hasGzip = typeof win.CompressionStream === 'function';
     var controller = null;
+    var folders = folderMemory(win);
+    // Tests that inject their own API or sink run on the page.
+    var canUseWorker = opts.worker !== false && !opts.apiFactory && !opts.downloadSinkFactory && typeof win.Worker === 'function';
 
     var caps = [];
     if (!hasFolderApi) caps.push('This browser cannot write to a folder directly, so each part is downloaded separately and held in memory until done. Keep parts small (e.g. 250MB) or use Chrome/Edge.');
@@ -1120,7 +1359,7 @@
       var txt = doc.createElement('span');
       var rows = cp.parts.reduce(function (a, p) { return a + p[0]; }, 0);
       var at = cp.window && cp.window[0] && cp.window[0].earliest ? ', continuing from ' + new Date(cp.window[0].earliest * 1000).toISOString() : '';
-      txt.textContent = 'An unfinished export "' + cp.config.prefix + '" can be resumed: ' + cp.parts.length + ' file(s), ' + rows.toLocaleString() + ' rows saved' + at + '. Choose the same folder (or keep the parts you already downloaded). ';
+      txt.textContent = 'An unfinished export "' + cp.config.prefix + '" can be resumed: ' + cp.parts.length + ' file(s), ' + rows.toLocaleString() + ' rows saved' + at + '. "Resume into folder" continues in the same folder (the browser may ask you to allow access again, or to choose it). ';
       resumeEl.appendChild(txt);
       if (hasFolderApi) {
         var b1 = doc.createElement('button');
@@ -1141,6 +1380,7 @@
         // The job of an interrupted slice is kept alive for resuming; free it.
         if (cp.resume && cp.resume.sid) makeApi(cp.config.app).deleteJob(cp.resume.sid).catch(function () {});
         checkpoints.clear();
+        folders.clear();
         showResume();
       });
       resumeEl.appendChild(b3);
@@ -1152,40 +1392,91 @@
       });
     }
 
+    function workerUrl() {
+      if (opts.workerUrl) return opts.workerUrl;
+      var scripts = doc.querySelectorAll('script[src]');
+      for (var i = 0; i < scripts.length; i++) {
+        if (/(^|\/)large_export\.js(\?|$)/.test(scripts[i].src)) return scripts[i].src;
+      }
+      return (opts.base || splunkWebBase(win.location)) + '/static/app/large_export/large_export.js';
+    }
+
+    /** The folder of the unfinished export, if the browser still lets us write to it. */
+    async function rememberedFolder() {
+      var dir = await folders.get();
+      if (!dir || typeof dir.requestPermission !== 'function') return null;
+      try {
+        return (await dir.requestPermission({ mode: 'readwrite' })) === 'granted' ? dir : null;
+      } catch (e) { return null; }
+    }
+
     async function start(kind, resumeFrom) {
       var cfg = null;
+      var awake = null;
       try {
+        // First, so that a second tab can never touch a running export's checkpoint or jobs.
+        awake = await keepAwake(win, doc);
+        if (awake.busy) throw new Error('Another tab or window is already running an export on this Splunk site. Wait for it to finish, or pause it first.');
         if (!resumeFrom) {
           cfg = readConfig();
           if (cfg.gzip && !hasGzip) cfg.gzip = false;
           var old = checkpoints.load();
-        if (old && !win.confirm('Starting a new export discards the unfinished one. Continue?')) return;
-        if (old && old.resume && old.resume.sid) makeApi(old.config.app).deleteJob(old.resume.sid).catch(function () {});
+          if (old && !win.confirm('Starting a new export discards the unfinished one. Continue?')) return;
+          if (old && old.resume && old.resume.sid) makeApi(old.config.app).deleteJob(old.resume.sid).catch(function () {});
         } else if (resumeFrom.config.gzip && !hasGzip) {
           throw new Error('This export used gzip, which this browser cannot do');
         }
-        var sinkFactory;
+        var dir = null;
         if (kind === 'folder') {
-          var dir = await win.showDirectoryPicker({ id: 'large-export', mode: 'readwrite' });
-          sinkFactory = directorySinkFactory(dir);
-        } else {
-          sinkFactory = (opts.downloadSinkFactory || downloadSinkFactory)(doc);
+          if (resumeFrom) dir = await rememberedFolder();
+          var reused = !!dir;
+          if (!dir) dir = await chooseFolder(win);
+          setRunning(true);
+          await checkFolderWritable(dir);
+          folders.set(dir);
         }
-        var api = makeApi(resumeFrom ? resumeFrom.config.app : cfg.app);
         controller = new AbortController();
         setRunning(true);
         logEl.textContent = '';
+        if (reused) log('info', 'Continuing in the same folder ("' + dir.name + '").');
         win.onbeforeunload = function () { return 'An export is running.'; };
-        var manifest = await runExport({
-          api: api, sinkFactory: sinkFactory, config: cfg, resumeFrom: resumeFrom,
-          checkpoints: checkpoints, signal: controller.signal, log: log, onProgress: onProgress
-        });
+
+        var app = resumeFrom ? resumeFrom.config.app : cfg.app;
+        var manifest;
+        var worker = canUseWorker ? await startWorker(win, workerUrl()) : null;
+        if (worker) {
+          try {
+            log('info', 'Running in a background worker.');
+            manifest = await runInWorker(worker, {
+              config: cfg, resumeFrom: resumeFrom, dir: dir,
+              api: { base: opts.base || splunkWebBase(win.location), app: app, formKey: csrfToken(doc) }
+            }, {
+              checkpoints: checkpoints, log: log, onProgress: onProgress, signal: controller.signal,
+              onFile: function (name, blob) { saveBlob(doc, name, blob); },
+              formKey: function () { return csrfToken(doc); }
+            });
+          } catch (e) {
+            if (!e.notStarted) throw e;
+            worker = null;
+          }
+        }
+        if (!worker) {
+          log('info', 'Running on the page (no background worker available). Keep this tab visible for best speed.');
+          manifest = await runExport({
+            api: makeApi(app),
+            sinkFactory: dir ? directorySinkFactory(dir) : (opts.downloadSinkFactory || downloadSinkFactory)(doc),
+            config: cfg, resumeFrom: resumeFrom,
+            checkpoints: checkpoints, signal: controller.signal, log: log, onProgress: onProgress
+          });
+        }
+        folders.clear();
         if (manifest.warnings.length) log('warn', manifest.warnings.length + ' warning(s); see the manifest file.');
       } catch (e) {
         if (isAbort(e) && !controller) log('warn', 'Cancelled.');
         else if (isAbort(e)) log('warn', 'Paused. Everything up to the last completed file is saved; use Resume to continue.');
         else { log('error', e.message || String(e)); if (checkpoints.load()) log('info', 'Progress saved; you can resume.'); }
       } finally {
+        if (awake && awake.release) awake.release();
         win.onbeforeunload = null;
         controller = null;
         setRunning(false);
@@ -1230,6 +1521,10 @@
     gzipSink: gzipSink,
     directorySinkFactory: directorySinkFactory,
     downloadSinkFactory: downloadSinkFactory,
+    blobSinkFactory: blobSinkFactory,
+    workerMain: workerMain,
+    keepAwake: keepAwake,
+    checkFolderWritable: checkFolderWritable,
     memorySinkFactory: memorySinkFactory,
     memoryCheckpoints: memoryCheckpoints,
     localStorageCheckpoints: localStorageCheckpoints,
