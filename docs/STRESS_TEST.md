@@ -41,6 +41,28 @@ node tests/stress/volume_browser.mjs 5000000 jsonl 1   # rows, csv|jsonl, gzip 1
 
 Memory does not grow with export size: the live heap after garbage collection is flat (no leak), and peaks are short-lived page buffers (one 50,000-row results page). Throughput here is limited by the Python mock, which generates about 30 MB/s of JSON. Against real Splunk, expect search time and network to dominate instead.
 
+## Scale test: 5 days at 23M events/day
+
+114,912,000 events (5 days × 266 events/s) through the real dashboard in headless Chromium. Settings: 15-minute slices, 2 parallel jobs, gzipped CSV split at 1 GB. Every job was capped at 300,000 results (finalized), to imitate a role's search disk quota. **Pause** was pressed halfway, then **Resume into folder** from the banner, as a user would.
+
+| | |
+|---|---|
+| Rows exported | **114,912,000**, verified in the browser: 0 missing, 0 duplicated |
+| Slices / search jobs | 480 slices (5 × 96), 0 truncated, 0 warnings |
+| Data | **40.0 GB** uncompressed CSV in **41 files** (40 × 1 GB + remainder) |
+| Time | 29.2 min including the pause, ~65,600 rows/s (limited by the Python mock) |
+| Pause / resume | Paused at 57.5M rows; the banner offered resume with 21 files saved; finished exactly |
+| Browser memory | Live JS heap after GC 28 MB at start, 28 MB at end (max 29 MB); peak heap 123 MB; renderer RSS max 459 MB |
+
+Memory stayed flat for the whole 40 GB. A 1-hour pilot with 1-hour slices showed the other path: those slices (~958k events) hit the 300k cap and were split automatically to 15 minutes. That works, but it re-runs searches, so 15m is the recommended starting slice for this volume (see [SIZING.md](SIZING.md)).
+
+Reproduce:
+
+```bash
+DENSITY=266 PAD=250 SLICE=15m JOB_CAP=300000 PAUSE_AT=0.5 SPLIT=1GB \
+  node tests/stress/volume_browser.mjs 114912000 csv 1
+```
+
 ## Problems found and fixed
 
 1. **Long time ranges crashed the export.** The checkpoint stored the full slice list. A year in 1-minute slices made a 23M-character checkpoint, above the browser's localStorage quota (about 5M), so the first save threw. *Fix:* slices are generated lazily from a time grid, keeping only a small window plus split halves. The checkpoint is now constant-size (under 6K characters in every scenario), and file entries are stored compactly as `[rows, bytes]`. A failed checkpoint save now gives a warning instead of killing the export.

@@ -53,6 +53,7 @@ DEFAULT_OPTS = {
     'vanish_rate': 0.0,  # chance per results call that the job is gone (404)
     'slow_polls': 1,     # status polls before a job reports DONE
     'seed': 1,
+    'density': 1,        # events per timestamp (e.g. 266 per second = 23M per day)
 }
 
 
@@ -64,7 +65,10 @@ def event_times(earliest, latest, opts=None):
     gap = o['gap_hours']
     while t < latest:
         if not (gap and (t // 3600) % gap == 0):
-            out.append((t, 0))
+            if o['density'] > 1:
+                out.extend((t, j) for j in range(o['density']))
+            else:
+                out.append((t, 0))
         t += step
     for ts, count in o['burst'].items():
         ts = int(ts)
@@ -96,7 +100,9 @@ def make_event(t, opts=None):
     }
     if n % 5 == 0:
         ev['sparse'] = 'x' * (n % 3 + 1)
-    if j:
+    if o.get('density', 1) > 1:
+        ev['seq'] = str(n * o['density'] + j)
+    elif j:
         ev['seq'] = '%d.%d' % (n, j)
     if o is DEFAULT_OPTS:
         return ev

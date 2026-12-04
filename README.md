@@ -11,6 +11,8 @@ Splunk Cloud makes it hard to export search results that run to gigabytes: the U
 | Resume | Checkpoint per file (in browser storage) | Checkpoint per slice (`manifest.json`) |
 | Server-side code | **None** (dashboard, JS, CSS) | n/a |
 
+For a worked example of a large export (5 days at 23M events/day: settings, size and time estimates), see [docs/SIZING.md](docs/SIZING.md).
+
 See [docs/RESEARCH.md](docs/RESEARCH.md) for the problem analysis and the other methods considered (UI export, `outputcsv`/`dump`, SDKs, push-to-S3, DDSS, Ingest Actions/Edge Processor, DB Connect).
 
 ## 1. The Splunk app (`large_export`)

@@ -4,6 +4,12 @@
 // the renderer's RSS throughout, then verifies every row in the browser.
 //
 // Run: node tests/stress/volume_browser.mjs [rows=2000000] [format=jsonl] [gzip=1] [screenshot.png]
+//
+// Optional environment:
+//   DENSITY=266   events per second (266/s = 23M/day); rows / DENSITY = seconds of data
+//   PAD=400       bytes of padding in _raw          JOB_CAP=n  server caps jobs at n results (finalized)
+//   SLICE=1d      slice size in the form             SPLIT=256MB  split size
+//   PAUSE_AT=0.4  press Pause at this fraction of rows, then Resume from the banner
 import { spawn, execSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import path from 'node:path';
@@ -19,13 +25,22 @@ const FORMAT = process.argv[3] || 'jsonl';
 const GZIP = (process.argv[4] ?? '1') === '1';
 const SHOT = process.argv[5];
 const NOW = 1_700_000_000;
+const DENSITY = Number(process.env.DENSITY || 1);
+const SECONDS = Math.ceil(ROWS / DENSITY);
+const PAD = Number(process.env.PAD ?? 400);
+const SLICE = process.env.SLICE || '1d';
+const SPLIT = process.env.SPLIT || '256MB';
+const SPLIT_BYTES = (() => { const m = /^(\d+)\s*(MB|GB)$/i.exec(SPLIT); return Number(m[1]) * 2 ** (m[2].toUpperCase() === 'GB' ? 30 : 20); })();
+const PAUSE_AT = Number(process.env.PAUSE_AT || 0);
+const FIRST_SEQ = (NOW - SECONDS) * DENSITY;
+if (SECONDS * DENSITY !== ROWS) throw new Error('rows must be a multiple of DENSITY');
 
 const proc = spawn('python3', [path.join(here, '..', 'mock_splunkd.py'), '0'], { stdio: ['ignore', 'pipe', 'inherit'] });
 const origin = await new Promise((resolve) => proc.stdout.on('data', (d) => {
   const m = /http:\/\/[\d.]+:\d+/.exec(String(d));
   if (m) resolve(m[0]);
 }));
-await fetch(origin + '/_mock?' + new URLSearchParams({ reset: 1, maxresultrows: 50000, opts: JSON.stringify({ step: 1, pad: 400 }) }));
+await fetch(origin + '/_mock?' + new URLSearchParams({ reset: 1, maxresultrows: 50000, job_cap: process.env.JOB_CAP || 0, opts: JSON.stringify({ step: 1, pad: PAD, density: DENSITY }) }));
 
 function rendererRssMB() {
   // Largest chromium renderer process (the page).
@@ -51,18 +66,19 @@ try {
   await cdp.send('Performance.enable');
   await page.goto(origin.replace('127.0.0.1', 'localhost') + '/en-US/app/large_export/large_export');
   await page.fill('textarea[name=search]', 'index=main');
-  await page.fill('input[name=earliest]', String(NOW - ROWS));
+  await page.fill('input[name=earliest]', String(NOW - SECONDS));
   await page.fill('input[name=latest]', String(NOW));
-  await page.fill('input[name=slice]', '1d');
+  await page.fill('input[name=slice]', SLICE);
   await page.fill('input[name=parallel]', '2');
   await page.selectOption('select[name=format]', FORMAT);
-  await page.fill('input[name=maxBytes]', '256MB');
+  await page.fill('input[name=maxBytes]', SPLIT);
   await page.fill('input[name=prefix]', 'vol');
   if (!GZIP) await page.uncheck('input[name=gzip]');
 
   const t0 = Date.now();
   await page.click('.lx-start-folder');
   let done = false;
+  let paused = null;
   while (!done) {
     await new Promise((r) => setTimeout(r, 2000));
     if (crashed) throw new Error('renderer crashed after ' + ((Date.now() - t0) / 1000).toFixed(0) + 's; last status: ' + (samples.at(-1) || {}).status);
@@ -77,14 +93,26 @@ try {
     process.stderr.write(`\r${samples.at(-1).t.toFixed(0)}s heap=${heap.toFixed(0)}MB rss=${samples.at(-1).rssMB.toFixed(0)}MB  ${status}        `);
     if (/Done:/.test(log)) done = true;
     if (/ERROR|error/.test(log) && !done) throw new Error('export error: ' + log.split('\n').slice(-5).join(' | '));
-    if (Date.now() - t0 > 30 * 60 * 1000) throw new Error('timeout');
+    if (Date.now() - t0 > 150 * 60 * 1000) throw new Error('timeout');
+    const rowsNow = Number(((/([\d,]+) rows/.exec(status) || [])[1] || '0').replace(/,/g, ''));
+    if (PAUSE_AT && !paused && rowsNow >= PAUSE_AT * ROWS) {
+      // Press Pause, wait for it to settle, then resume from the banner, as a user would.
+      await page.click('.lx-stop');
+      await page.waitForFunction(() => /Paused/.test(document.querySelector('.lx-log').textContent), null, { timeout: 600000 });
+      const banner = await page.textContent('.lx-resume');
+      paused = { atRows: rowsNow, atSec: Math.round((Date.now() - t0) / 1000), banner: banner.slice(0, 200) };
+      process.stderr.write(`\nPAUSED at ${rowsNow} rows: ${paused.banner}\n`);
+      await new Promise((r) => setTimeout(r, 3000));
+      await page.click('.lx-resume button:has-text("Resume into folder")');
+    }
   }
   const secs = (Date.now() - t0) / 1000;
   process.stderr.write('\n');
   if (SHOT) await page.screenshot({ path: SHOT, fullPage: true });
 
   // Verify in the page: stream every file back, count rows, check each seq exactly once.
-  const check = await page.evaluate(async ({ NOW, ROWS, FORMAT }) => {
+  const fullLog = await page.textContent('.lx-log');
+  const check = await page.evaluate(async ({ FIRST_SEQ, ROWS, FORMAT }) => {
     const dir = await (await navigator.storage.getDirectory()).getDirectoryHandle('volume');
     const seen = new Uint8Array(ROWS);
     let rows = 0, dups = 0, bad = 0, files = 0, diskBytes = 0, manifest = null;
@@ -100,7 +128,7 @@ try {
       if (name.endsWith('.gz')) s = s.pipeThrough(new DecompressionStream('gzip'));
       const reader = s.pipeThrough(new TextDecoderStream()).getReader();
       let carry = '';
-      const re = FORMAT === 'jsonl' ? /"seq":"(\d+)"/ : /,(\d{10}),/;
+      const re = FORMAT === 'jsonl' ? /"seq":"(\d+)"/ : /,(\d{6,}),"a\d/;
       let first = FORMAT === 'csv';
       for (;;) {
         const { done, value } = await reader.read();
@@ -112,7 +140,7 @@ try {
           if (first) { first = false; continue; }
           const m = re.exec(line);
           if (!m) { bad++; continue; }
-          const i = Number(m[1]) - (NOW - ROWS);
+          const i = Number(m[1]) - FIRST_SEQ;
           if (i < 0 || i >= ROWS) { bad++; continue; }
           if (seen[i]) dups++;
           seen[i] = 1;
@@ -123,13 +151,16 @@ try {
     }
     let missing = 0;
     for (let i = 0; i < ROWS; i++) if (!seen[i]) missing++;
-    return { rows, dups, bad, missing, files, diskBytes, manifestRows: manifest && manifest.rows, uncompressed: manifest && manifest.bytes_uncompressed, maxPart: manifest && Math.max(...manifest.parts.map((p) => p.bytes_uncompressed)) };
-  }, { NOW, ROWS, FORMAT });
+    return { rows, dups, bad, missing, files, diskBytes, manifestRows: manifest && manifest.rows, uncompressed: manifest && manifest.bytes_uncompressed, maxPart: manifest && Math.max(...manifest.parts.map((p) => p.bytes_uncompressed)), slices: manifest && manifest.slices, warnings: manifest && manifest.warningCount };
+  }, { FIRST_SEQ, ROWS, FORMAT });
 
   const heaps = samples.map((s) => s.heapMB);
   const rss = samples.map((s) => s.rssMB);
   const report = {
-    rows: ROWS, format: FORMAT, gzip: GZIP, seconds: secs,
+    rows: ROWS, format: FORMAT, gzip: GZIP, seconds: secs, minutes: +(secs / 60).toFixed(1),
+    density: DENSITY, days: +(SECONDS / 86400).toFixed(2), slice: SLICE, jobCap: Number(process.env.JOB_CAP || 0),
+    slicesRun: check.slices, autoSplits: (fullLog.match(/splitting it in two/g) || []).length, manifestWarnings: check.warnings,
+    pause: paused,
     rowsPerSec: Math.round(ROWS / secs),
     uncompressedGB: +(check.uncompressed / 2 ** 30).toFixed(2),
     onDiskMB: +(check.diskBytes / 2 ** 20).toFixed(1),
@@ -149,7 +180,7 @@ try {
   };
   // CSV rows span two lines (the multivalue field holds a newline), so a line-based
   // reader sees exactly one continuation line per row.
-  report.ok = check.rows === ROWS && !check.missing && !check.dups && check.bad === (FORMAT === 'csv' ? ROWS : 0) && check.manifestRows === ROWS && check.maxPart <= 256 * 2 ** 20;
+  report.ok = check.rows === ROWS && !check.missing && !check.dups && check.bad === (FORMAT === 'csv' ? ROWS : 0) && check.manifestRows === ROWS && check.maxPart <= SPLIT_BYTES;
   console.log(JSON.stringify(report, null, 1));
   process.exitCode = report.ok ? 0 : 1;
 } finally {
