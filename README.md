@@ -46,23 +46,20 @@ Output: `prefix_part00001.csv.gz`, `prefix_part00002.csv.gz`, … plus `prefix_m
 
 Searches run as the logged-in user, so normal role permissions and quotas apply.
 
-## 2. The CLI (`tools/splunk_export.py`)
+## 2. The CLI: `splunk-export` (`tools/splunk_export.py`)
 
-Standard library only. On Splunk Cloud, enable REST API access for your IP first (Admin Config Service, `search-api` allow list) and create a token (Settings → Tokens).
+For anyone with REST API access (port 8089). It's faster than the app (each slice is streamed by its own worker process) and has no browser in the loop. Python 3.9+ standard library only. Run the file directly or `pip install .` for the `splunk-export` command. Full guide: [docs/CLI.md](docs/CLI.md).
 
 ```bash
-export SPLUNK_TOKEN=...
-python3 tools/splunk_export.py \
-  --url https://<stack>.splunkcloud.com:8089 \
-  --search 'index=web sourcetype=access_combined | fields _time clientip status uri bytes' \
-  --earliest -30d@d --latest @d \
-  --slice 1h --parallel 4 \
-  --format csv --split-size 1GB \
-  --out ./web_export
+export SPLUNK_URL=https://<stack>.splunkcloud.com:8089 SPLUNK_TOKEN=...
+splunk-export estimate --search 'index=web' --earliest -5d@d --latest @d --slice 15m   # pilot + extrapolate
+splunk-export export   --search 'index=web' --earliest -5d@d --latest @d --slice 15m \
+                       --parallel 4 --format csv --split-size 1GB --out ./web_export
+splunk-export verify ./web_export                                                       # SHA-256 + sizes (+ --rows)
 ```
-- To **resume** after Ctrl-C or a failure, run the same command again. Finished slices are kept and unfinished ones are redone. `--restart` starts over.
-- `--dry-run` lists the slices; `--fields a,b,c` fixes the columns; `--format jsonl`; `--no-gzip`; `--split-rows N`.
-- `manifest.json` records every file with its row count, size and SHA-256. The exit code is `0` when complete and `2` if any slice failed after retries.
+- **Resume** after Ctrl-C, a crash or failed slices: run the same command again.
+- `--sid <id>` exports an existing job; `--dry-run` lists the slices; `--fields a,b,c`, `--format jsonl`, `--no-gzip`, `--split-rows N`.
+- Exit codes: `0` complete, `1` verify found problems, `2` some slices failed, `130` interrupted.
 
 ## Tests
 
@@ -77,6 +74,8 @@ node tests/e2e_browser.mjs                 # real dashboard UI in Chromium (need
 Stress tests (fault injection, pause storms, schema extremes, adaptive splitting, GB-scale volume with memory sampling) are in `tests/stress/`. Results are in [docs/STRESS_TEST.md](docs/STRESS_TEST.md).
 
 ```bash
+python3 tests/stress/stress_cli.py                          # CLI: faults, Ctrl-C, kill -9, verify, estimate
+python3 tests/stress/stress_cli.py scale                    # CLI: 115M rows
 node tests/stress/stress_engine.mjs                         # 14 scenarios, every row validated; SEED=n varies fault timing
 node tests/stress/volume_browser.mjs 2000000 jsonl 1        # rows, format, gzip
 ```

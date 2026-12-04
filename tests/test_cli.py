@@ -142,13 +142,9 @@ class CliTest(unittest.TestCase):
         self.assertTrue(all('.jsonl' in n or n == 'manifest.json' for n in os.listdir(self.out)))
 
     def test_schema_growth_rolls_csv_part(self):
-        old = splunk_export.SCHEMA_LOOKAHEAD
-        splunk_export.SCHEMA_LOOKAHEAD = 1  # header from the first row only
-        try:
-            # newest event in the last hour has seq 169999999 (n % 5 == 4): no 'sparse' field
-            rc, err = self.run_cli('--earliest', '-1h', '--slice', '0', '--no-gzip')
-        finally:
-            splunk_export.SCHEMA_LOOKAHEAD = old
+        # Header from the first row only. The newest event in the last hour has
+        # seq 169999999 (n % 5 == 4), so it has no 'sparse' field.
+        rc, err = self.run_cli('--earliest', '-1h', '--slice', '0', '--no-gzip', '--schema-lookahead', '1')
         self.assertEqual(rc, 0, err)
         parts = self.all_parts(self.manifest())
         self.assertEqual(len(parts), 2)

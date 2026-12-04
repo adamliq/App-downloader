@@ -54,6 +54,8 @@ DEFAULT_OPTS = {
     'slow_polls': 1,     # status polls before a job reports DONE
     'seed': 1,
     'density': 1,        # events per timestamp (e.g. 266 per second = 23M per day)
+    'stream_reset_rate': 0.0,  # chance an export stream is cut off part-way
+    'stream_stall_rate': 0.0,  # chance an export stream stops sending (hangs) part-way
 }
 
 
@@ -353,7 +355,8 @@ class Handler(BaseHTTPRequestHandler):
     def _export(self, p):
         e = parse_time(p.get('earliest_time'), STATE.now) if p.get('earliest_time') else 0.0
         l = parse_time(p.get('latest_time'), STATE.now)
-        times = [t for t, _ in event_times(e, l)]
+        opts = STATE.opts
+        times = event_times(e, l, opts)
         self.send_response(200)
         self.send_header('Content-Type', 'application/json')
         self.send_header('Transfer-Encoding', 'chunked')
@@ -362,21 +365,32 @@ class Handler(BaseHTTPRequestHandler):
         def chunk(data):
             self.wfile.write(b'%x\r\n%s\r\n' % (len(data), data))
 
-        fail = False
+        fail = stall = False
         with STATE.lock:
             if e in STATE.fail_export_once:
                 STATE.fail_export_once.discard(e)
                 fail = True
+            roll = STATE.rng.random()
+            cut_at = STATE.rng.random()
+        if roll < opts['stream_reset_rate']:
+            fail = True
+            STATE.faults['stream_reset'] = STATE.faults.get('stream_reset', 0) + 1
+        elif roll < opts['stream_reset_rate'] + opts['stream_stall_rate']:
+            stall = True
+            STATE.faults['stream_stall'] = STATE.faults.get('stream_stall', 0) + 1
+        cut = int(len(times) * cut_at) if (fail and roll < 1) else len(times) // 2
         chunk(json.dumps({'preview': True, 'offset': 0, 'result': {'ignored': 'preview'}}).encode() + b'\n')
         buf = []
         for i, t in enumerate(times):
-            if fail and i == len(times) // 2:
+            if (fail or stall) and i == cut:
                 if buf:
                     chunk(b''.join(buf))
                 self.wfile.flush()
+                if stall:
+                    time.sleep(3600)  # keep the socket open but send nothing
                 self.close_connection = True
                 return  # drop the connection mid-stream (no terminating chunk)
-            obj = {'preview': False, 'offset': i, 'result': make_event(t)}
+            obj = {'preview': False, 'offset': i, 'result': make_event(t, opts)}
             if i == len(times) - 1:
                 obj['lastrow'] = True
             # Splunk sometimes emits objects without newlines between them;
@@ -391,8 +405,14 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(b'0\r\n\r\n')
 
 
-def serve(port=0):
-    srv = ThreadingHTTPServer(('127.0.0.1', port), Handler)
+class ForkingServer(__import__('socketserver').ForkingMixIn, ThreadingHTTPServer):
+    """One process per request: for throughput tests (state changes made while
+    handling a request are not shared, so don't combine with fault injection)."""
+    max_children = 64
+
+
+def serve(port=0, fork=False):
+    srv = (ForkingServer if fork else ThreadingHTTPServer)(('127.0.0.1', port), Handler)
     srv.daemon_threads = True
     th = threading.Thread(target=srv.serve_forever, daemon=True)
     th.start()
@@ -400,8 +420,14 @@ def serve(port=0):
 
 
 if __name__ == '__main__':
-    import sys
-    s = serve(int(sys.argv[1]) if len(sys.argv) > 1 else 8089)
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument('port', nargs='?', type=int, default=8089)
+    ap.add_argument('--fork', action='store_true', help='one process per request (throughput tests)')
+    ap.add_argument('--opts', default='{}', help='JSON stress knobs (see DEFAULT_OPTS)')
+    a = ap.parse_args()
+    STATE.opts.update(json.loads(a.opts))
+    s = serve(a.port, fork=a.fork)
     print('mock splunkd on http://127.0.0.1:%d' % s.server_address[1], flush=True)
     try:
         while True:

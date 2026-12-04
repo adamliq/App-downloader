@@ -79,3 +79,34 @@ Note on #4: the stall itself came from the test setup. Playwright's default brow
 - **Download (fallback) mode** holds each file in memory until it's complete, so keep the split size at 250 MB or less in browsers without the File System Access API. Not stress-tested beyond the end-to-end test.
 - **Unsplittable dense data** (more events in one second than the job can hold) can't be exported completely by time slicing. The app warns and records it in the manifest. Raising `max_count` (if the cap is ours, not Splunk's) or narrowing the search is the fix.
 - Re-running a slice after its job vanished skips the rows already written. That's exact only if the search returns rows in a stable order. Raw event searches do in practice. Add `| sort 0 _time` for strict guarantees.
+
+## Command-line exporter
+
+`tests/stress/stress_cli.py` runs `tools/splunk_export.py` as a real subprocess (with its worker processes) against the mock splunkd, also in its own process, so signals and kills behave like the real thing. Every exported row is checked against the generator.
+
+| Scenario | What it throws at the CLI | Result |
+|---|---|---|
+| chaos | 144 slices; 503/429, connection resets, and streams cut part-way (52 faults); hostile values | Exact |
+| stalls | 15% of streams stop sending but keep the connection open | Detected by `--timeout`, retried, exact |
+| ctrl-c | SIGINT to the process group 3 times, then the same command again | Exit 130 each time, resume exact, `verify --rows` OK |
+| kill-9 | SIGKILL to the **main process only**, 3 times | 0 orphaned workers (they exit when the parent dies), resume exact, `verify --rows` OK |
+| schema | 300 extra fields, 40 rotating field names, 1 MB values; CSV and JSONL | Exact |
+| sid | `--sid` on a job that is still running, paged at 1,000 rows | Waits for it, exports exactly, leaves the job alone |
+| verify | Flipped byte, deleted file, stray leftover file | All three reported, exit 1; a good export passes |
+| estimate | 1 h pilot extrapolated to 12 h vs. the real 12 h export | Rows, size and file count exact (uniform data) |
+
+**Scale: 5 days at 23M events/day.** 114,912,000 events, `--slice 15m --parallel 4`, gzipped CSV, mock forking one process per request:
+
+| | |
+|---|---|
+| Time | **9 min 6 s**, ~210,500 rows/s (the progress ETA was right to within seconds) |
+| Output | 40.0 GB uncompressed → 395 MB on disk (mock data is very compressible), 480 files |
+| Check | `verify` OK; every one of the 114,912,000 rows present exactly once |
+
+### Found and fixed
+
+1. **Parallelism did not help.** With threads, `--parallel 4` was no faster than `--parallel 1` (~87k rows/s), because JSON parsing and CSV writing are CPU-bound and Python threads share one interpreter lock. *Fix:* each slice runs in its own worker process: 89k → 173k → 210k rows/s at 1 → 2 → 4 workers on a 4-core machine.
+2. **Workers could outlive a killed main process** and race a resumed run on the same files. *Fix:* workers exit within a second when their parent disappears. Verified with `kill -9`.
+3. **`--sid` would silently export 0 rows from real Splunk.** A helper forced `output_mode=json`, overriding the `json_rows` the paging code asked for, and an empty page ended the export "successfully". *Fix:* the requested format is kept, and an unexpected format or an early empty page is now an error.
+4. **`estimate` undercounted files**: it ignored that every slice writes its own files. Fixed: it predicted 24 against an actual 24.
+

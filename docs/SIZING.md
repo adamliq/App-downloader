@@ -57,14 +57,19 @@ For example, a pilot hour that takes 1 minute means about 2 hours for the full r
 
 ## If you have REST API access
 
-The CLI is faster for this volume because it streams each slice without storing it as a job first:
+The CLI is faster for this volume: each slice is streamed by its own worker process, without storing it as a job first. It also estimates for you:
 
 ```bash
-python3 tools/splunk_export.py --url https://<stack>.splunkcloud.com:8089 \
-  --search '<your SPL>' --earliest -5d@d --latest @d \
-  --slice 15m --parallel 4 --format csv --split-size 1GB --out ./export
+splunk-export estimate --search '<your SPL>' --earliest -5d@d --latest @d --slice 15m --parallel 4
+splunk-export export   --search '<your SPL>' --earliest -5d@d --latest @d --slice 15m --parallel 4 \
+                       --format csv --split-size 1GB --out ./export
+splunk-export verify ./export
 ```
+
+The CLI writes files per slice, so expect at least one file per slice (480 here). See [CLI.md](CLI.md).
 
 ## Tested at this scale
 
-The whole run was reproduced against the mock server: 114,912,000 events (5 days × 266/s), with each job capped at 300,000 results to imitate a role's disk quota, and a Pause → Resume halfway through. Results are in [STRESS_TEST.md](STRESS_TEST.md#scale-test-5-days-at-23m-eventsday).
+**CLI:** 114,912,000 events in 9 min 6 s (210k rows/s, 4 worker processes, against the mock), 480 files, every row checked. See [STRESS_TEST.md](STRESS_TEST.md#command-line-exporter).
+
+**App:** the whole run was reproduced against the mock server: 114,912,000 events (5 days × 266/s), with each job capped at 300,000 results to imitate a role's disk quota, and a Pause → Resume halfway through. Results are in [STRESS_TEST.md](STRESS_TEST.md#scale-test-5-days-at-23m-eventsday).
