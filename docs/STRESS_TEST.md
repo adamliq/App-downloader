@@ -212,6 +212,14 @@ under five time zones (including +12:45 and daylight saving zones); browser test
 that picks a two-hour range, exports it and checks the rows, the slice boundaries and the manifest;
 the full unit, CLI, browser and 14-scenario stress suites; AppInspect. Not tested on real Splunk or real Edge.
 
+## App 1.6.0: time zone choice and UTC equivalents
+
+The pickers have a time zone selector (this computer, UTC, or any named zone) and the form shows Earliest
+and Latest in UTC. Tested: unit test of zone conversion (Sydney, New York in winter and summer and across
+both daylight-saving changes, Kolkata, Chatham) run under four process time zones; browser test that
+switches zones, checks the UTC lines, exports a range picked in New York time from a Sydney-time browser
+and checks the manifest. Not tested on real Splunk or real Edge.
+
 ### Not implemented, on purpose
 
 - **Requesting CSV from Splunk and streaming it to disk.** Splitting files, dropping internal fields and keeping headers stable all depend on the exact CSV Splunk returns (multivalue columns, quoting), which the mock would only imitate. The browser is also not the limit in these tests. This needs a real stack first.

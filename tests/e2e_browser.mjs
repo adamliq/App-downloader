@@ -237,8 +237,44 @@ try {
   await p2.reload();
   assert.equal(await p2.inputValue('input[name=earliest]'), '2023-11-15T06:00:00+11:00');
   assert.equal(await p2.inputValue('.lx-dt[data-for=earliest]'), '2023-11-15T06:00');
+  // Time zone choice and the UTC equivalents.
+  assert.match(await p2.textContent('select[name=timeZone] option:checked'), /This computer \(Australia\/Sydney\)/);
+  assert.equal(await p2.textContent('.lx-utc-earliest'), '2023-11-14 19:00:00 UTC');
+  assert.equal(await p2.textContent('.lx-utc-latest'), '2023-11-14 21:00:00 UTC');
+  // Changing the zone keeps the clock time and moves the instant.
+  await p2.selectOption('select[name=timeZone]', 'UTC');
+  assert.equal(await p2.inputValue('input[name=earliest]'), '2023-11-15T06:00:00+00:00');
+  assert.equal(await p2.textContent('.lx-utc-earliest'), '2023-11-15 06:00:00 UTC');
+  await p2.selectOption('select[name=timeZone]', 'America/New_York');
+  assert.equal(await p2.inputValue('input[name=earliest]'), '2023-11-15T06:00:00-05:00');
+  assert.equal(await p2.inputValue('.lx-dt[data-for=earliest]'), '2023-11-15T06:00');
+  assert.equal(await p2.textContent('.lx-utc-earliest'), '2023-11-15 11:00:00 UTC');
+  assert.match(await p2.textContent('.lx-time-hint'), /America\/New_York, UTC-05:00/);
+  // A picked time in the chosen zone; a relative time has no fixed UTC value.
+  await p2.fill('.lx-dt[data-for=earliest]', '2023-11-14T14:00');
+  await p2.fill('.lx-dt[data-for=latest]', '2023-11-14T16:00');
+  assert.equal(await p2.inputValue('input[name=latest]'), '2023-11-14T16:00:00-05:00');
+  assert.equal(await p2.textContent('.lx-utc-latest'), '2023-11-14 21:00:00 UTC');
+  await p2.fill('input[name=prefix]', 'pickny');
+  await p2.click('.lx-start-folder');
+  let manNy = null;
+  for (let i = 0; i < 300 && !(manNy && manNy.rows === 720); i++) {
+    await p2.waitForTimeout(200);
+    manNy = await p2.evaluate(async () => {
+      try {
+        const dir = await (await navigator.storage.getDirectory()).getDirectoryHandle('picker-test');
+        return JSON.parse(await (await (await dir.getFileHandle('pickny_manifest.json')).getFile()).text());
+      } catch (e) { return null; }
+    });
+  }
+  assert.deepEqual([manNy.earliest, manNy.latest, manNy.rows], ['1699988400.000', '1699995600.000', 720]);
+  await p2.fill('input[name=latest]', 'now');
+  assert.match(await p2.textContent('.lx-utc-latest'), /relative time/);
+  await p2.reload();
+  assert.equal(await p2.inputValue('select[name=timeZone]'), 'America/New_York');
+  assert.equal(await p2.inputValue('.lx-dt[data-for=earliest]'), '2023-11-14T14:00');
   await ctx2.close();
-  console.log('date and time pickers OK');
+  console.log('date and time pickers + time zone + UTC OK');
   console.log('E2E PASS');
 } finally {
   await browser.close();

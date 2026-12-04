@@ -1,5 +1,5 @@
-web_access_log_20261204_224117.txt              1009 bytes
-web_access_log_20261204_224123.txt              2755 bytes
+web_access_log_20261204_232327.txt               900 bytes
+web_access_log_20261204_232332.txt              2755 bytes
 web_access_manifest.json                        2150 bytes
 web_access_part00001.csv.gz                  4217407 bytes
 web_access_part00002.csv.gz                   291616 bytes

@@ -542,3 +542,33 @@ test('picked dates become epoch seconds; relative times and epochs pass through'
     assert.equal(LX.parseAbsoluteTime(iso).getTime(), d.getTime(), iso);
   }
 });
+
+test('picked dates in a chosen time zone, and their UTC equivalents', () => {
+  // The same answers whatever the TZ of this process.
+  assert.equal(LX.toSplunkTime('2026-12-04T09:30', 'Australia/Sydney'), '1796337000.000');
+  assert.equal(LX.toSplunkTime('2026-12-03T22:30', 'UTC'), '1796337000.000');
+  assert.equal(LX.toSplunkTime('2026-12-03 17:30', 'America/New_York'), '1796337000.000');
+  assert.equal(LX.toSplunkTime('2026-07-01T12:00', 'America/New_York'), (Date.UTC(2026, 6, 1, 16) / 1000).toFixed(3)); // daylight time
+  assert.equal(LX.toSplunkTime('2026-12-04T11:15', 'Pacific/Chatham'), (Date.UTC(2026, 11, 3, 21, 30) / 1000).toFixed(3)); // +13:45
+  assert.equal(LX.toSplunkTime('2026-12-04T04:00', 'Asia/Kolkata'), (Date.UTC(2026, 11, 3, 22, 30) / 1000).toFixed(3));
+  // An explicit offset wins over the chosen zone; relative times pass through; bad dates are left alone.
+  assert.equal(LX.toSplunkTime('2026-12-04T09:30:00+11:00', 'America/New_York'), '1796337000.000');
+  assert.equal(LX.toSplunkTime('-7d@d', 'UTC'), '-7d@d');
+  assert.equal(LX.toSplunkTime('2026-02-31', 'UTC'), '2026-02-31');
+  const d = new Date(1796337000000);
+  assert.equal(LX.zonedIso(d, 'Australia/Sydney'), '2026-12-04T09:30:00+11:00');
+  assert.equal(LX.zonedIso(d, 'America/New_York'), '2026-12-03T17:30:00-05:00');
+  assert.equal(LX.zonedIso(d, 'UTC'), '2026-12-03T22:30:00+00:00');
+  assert.equal(LX.zonedIso(d, ''), LX.localIso(d));
+  assert.equal(LX.utcText(d), '2026-12-03 22:30:00 UTC');
+  assert.equal(LX.zoneOffsetMinutes(new Date(Date.UTC(2026, 6, 1)), 'Australia/Sydney'), 600);
+  // Round trip across both New York daylight-saving changes of 2026, every 30 minutes.
+  for (const start of [Date.UTC(2026, 2, 8, 4), Date.UTC(2026, 10, 1, 3)]) {
+    for (let i = 0; i < 12; i++) {
+      const t = new Date(start + i * 1800000);
+      assert.equal(LX.parseAbsoluteTime(LX.zonedIso(t, 'America/New_York'), 'UTC').getTime(), t.getTime());
+    }
+  }
+  // A wall time just after the spring-forward gap resolves to the right instant.
+  assert.equal(LX.toSplunkTime('2026-03-08T03:30', 'America/New_York'), (Date.UTC(2026, 2, 8, 7, 30) / 1000).toFixed(3));
+});

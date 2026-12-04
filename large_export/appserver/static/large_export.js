@@ -34,7 +34,7 @@
 })(typeof self !== 'undefined' ? self : this, function () {
   'use strict';
 
-  var VERSION = '1.5.0';
+  var VERSION = '1.6.0';
   var CHECKPOINT_VERSION = 2;
   var CHECKPOINT_KEY = 'large_export:checkpoint:v2';
   var INTERNAL_KEEP = { _time: true, _raw: true };
@@ -96,8 +96,53 @@
       (off < 0 ? '-' : '+') + pad2(Math.floor(a / 60)) + ':' + pad2(a % 60);
   }
 
-  /** The Date of an absolute time such as 2026-12-04, 2026-12-04 09:30 or 2026-12-04T09:30:00+11:00; null for anything else. Without an offset it is local time. */
-  function parseAbsoluteTime(str) {
+  /** Wall-clock parts of a Date in an IANA time zone ('' = this computer's zone). */
+  function zoneParts(d, tz) {
+    if (!tz) return { y: d.getFullYear(), mo: d.getMonth() + 1, da: d.getDate(), h: d.getHours(), mi: d.getMinutes(), se: d.getSeconds() };
+    var out = {};
+    new Intl.DateTimeFormat('en-US', { timeZone: tz, hourCycle: 'h23', year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric' })
+      .formatToParts(d).forEach(function (p) { out[p.type] = parseInt(p.value, 10); });
+    return { y: out.year, mo: out.month, da: out.day, h: out.hour % 24, mi: out.minute, se: out.second };
+  }
+
+  /** Minutes east of UTC of a time zone at a given instant. */
+  function zoneOffsetMinutes(d, tz) {
+    if (!tz) return -d.getTimezoneOffset();
+    var p = zoneParts(d, tz);
+    return Math.round((Date.UTC(p.y, p.mo - 1, p.da, p.h, p.mi, p.se) - Math.floor(d.getTime() / 1000) * 1000) / 60000);
+  }
+
+  function offsetText(off) {
+    var a = Math.abs(off);
+    return (off < 0 ? '-' : '+') + pad2(Math.floor(a / 60)) + ':' + pad2(a % 60);
+  }
+
+  /** A Date as wall-clock time in a time zone with its UTC offset, e.g. 2026-12-04T09:30:00+11:00. */
+  function zonedIso(d, tz) {
+    if (!tz) return localIso(d);
+    var p = zoneParts(d, tz);
+    return p.y + '-' + pad2(p.mo) + '-' + pad2(p.da) + 'T' + pad2(p.h) + ':' + pad2(p.mi) + ':' + pad2(p.se) + offsetText(zoneOffsetMinutes(d, tz));
+  }
+
+  /** The Date of a wall-clock time in a time zone (two passes, so daylight saving changes are handled). */
+  function zonedDate(y, mo, da, h, mi, se, ms, tz) {
+    var wall = Date.UTC(y, mo - 1, da, h, mi, se, ms);
+    var t = wall - zoneOffsetMinutes(new Date(wall), tz) * 60000;
+    t = wall - zoneOffsetMinutes(new Date(t), tz) * 60000;
+    return new Date(t);
+  }
+
+  /** e.g. "2026-12-03 22:30:00 UTC". */
+  function utcText(d) {
+    return d.toISOString().slice(0, 19).replace('T', ' ') + ' UTC';
+  }
+
+  function isTimeZone(tz) {
+    try { new Intl.DateTimeFormat('en-US', { timeZone: tz }); return true; } catch (e) { return false; }
+  }
+
+  /** The Date of an absolute time such as 2026-12-04, 2026-12-04 09:30 or 2026-12-04T09:30:00+11:00; null for anything else. Without an offset it is in time zone tz (default: this computer's). */
+  function parseAbsoluteTime(str, tz) {
     var m = ABS_TIME_RE.exec(String(str || '').trim());
     if (!m) return null;
     var y = +m[1], mo = +m[2], da = +m[3], h = +(m[4] || 0), mi = +(m[5] || 0), se = +(m[6] || 0), ms = m[7] ? Math.round(parseFloat(m[7]) * 1000) : 0;
@@ -110,6 +155,9 @@
         offMin = (o.charAt(0) === '-' ? -1 : 1) * (parseInt(o.slice(1, 3), 10) * 60 + parseInt(o.slice(3, 5), 10));
       }
       d = new Date(Date.UTC(y, mo - 1, da, h, mi, se, ms) - offMin * 60000);
+    } else if (tz) {
+      if (da > new Date(Date.UTC(y, mo, 0)).getUTCDate()) return null;
+      d = zonedDate(y, mo, da, h, mi, se, ms, tz);
     } else {
       d = new Date(y, mo - 1, da, h, mi, se, ms);
       if (d.getMonth() !== mo - 1 || d.getDate() !== da) return null; // e.g. 31 February
@@ -122,8 +170,8 @@
    * time becomes epoch seconds (no dependence on the Splunk user's time zone
    * setting); relative times (-7d@d, now, @d) and epochs pass through.
    */
-  function toSplunkTime(str) {
-    var d = parseAbsoluteTime(str);
+  function toSplunkTime(str, tz) {
+    var d = parseAbsoluteTime(str, tz);
     return d ? (d.getTime() / 1000).toFixed(3) : String(str === undefined || str === null ? '' : str).trim();
   }
 
@@ -1810,6 +1858,10 @@
     '        <label title="Leave on Default unless you know the search needs another mode. Fast skips field discovery.">Search mode<select name="searchMode"><option value="">Default</option><option value="fast">Fast</option><option value="smart">Smart</option><option value="verbose">Verbose</option></select></label>',
     '        <label title="Used when slices are sized automatically.">Target rows per slice<input name="targetRows" type="number" min="1000" value="200000"></label>',
     '      </div>',
+    '      <div class="lx-timebar">',
+    '        <label title="The time zone of the date and time pickers, and of typed dates without an offset.">Time zone for picked times<select name="timeZone"></select></label>',
+    '        <div class="lx-utc" aria-live="polite"><div>Earliest in UTC: <b class="lx-utc-earliest"></b></div><div>Latest in UTC: <b class="lx-utc-latest"></b></div></div>',
+    '      </div>',
     '      <div class="lx-hint lx-time-hint"></div>',
     '      <label class="lx-check"><input type="checkbox" name="autoSlice"> Size slices automatically: count the events first (one extra search over the whole range), then cut slices of about the target size. Also warns about periods too dense to export.</label>',
     '      <label class="lx-check"><input type="checkbox" name="countCheck"> Count check: also run "| stats count" for every slice and warn if it differs from the rows exported (doubles the number of searches)</label>',
@@ -1968,8 +2020,8 @@
         if (!cfg.sid) throw new Error('Enter a search job ID');
       } else {
         cfg.search = field('search').value;
-        cfg.earliest = toSplunkTime(field('earliest').value);
-        cfg.latest = toSplunkTime(field('latest').value);
+        cfg.earliest = toSplunkTime(field('earliest').value, field('timeZone').value);
+        cfg.latest = toSplunkTime(field('latest').value, field('timeZone').value);
         cfg.sliceSec = parseDuration(field('slice').value);
         cfg.parallel = parseInt(field('parallel').value, 10) || 1;
         cfg.maxCount = parseInt(field('maxCount').value, 10) || 0;
@@ -2139,7 +2191,7 @@
 
     // ---- remembered settings and links from elsewhere -----------------
     var SETTINGS_KEY = 'large_export:settings:v1';
-    var SETTING_FIELDS = ['search', 'earliest', 'latest', 'slice', 'parallel', 'app', 'maxCount', 'searchMode', 'targetRows', 'autoSlice', 'countCheck', 'auditTag',
+    var SETTING_FIELDS = ['search', 'earliest', 'latest', 'slice', 'parallel', 'app', 'maxCount', 'timeZone', 'searchMode', 'targetRows', 'autoSlice', 'countCheck', 'auditTag',
       'allFields', 'format', 'order', 'maxBytes', 'maxRows', 'pageSize', 'pageParallel', 'fieldList', 'gzip', 'hash', 'dropInternal'];
 
     function setField(name, value) {
@@ -2257,23 +2309,59 @@
     // ---- date and time pickers for Earliest / Latest -----------------
     // The text box stays the source of truth: it takes relative times, and a
     // picked date is written into it as local time with its UTC offset.
+    var tzSelect = field('timeZone');
+    var localZone = '';
+    try { localZone = new Intl.DateTimeFormat().resolvedOptions().timeZone || ''; } catch (e) { /* older browser */ }
+    (function fillZones() {
+      var zones = [];
+      try { zones = Intl.supportedValuesOf('timeZone'); } catch (e) { /* older browser: computer's zone and UTC only */ }
+      var html = '<option value="">This computer' + (localZone ? ' (' + localZone + ')' : '') + '</option><option value="UTC">UTC</option>';
+      zones.forEach(function (z) { if (z !== 'UTC') html += '<option value="' + z + '">' + z + '</option>'; });
+      tzSelect.innerHTML = html;
+    })();
+    function zone() { return tzSelect.value; }
+    function showUtc() {
+      ['earliest', 'latest'].forEach(function (name) {
+        var v = field(name).value.trim();
+        var d = parseAbsoluteTime(v, zone());
+        var txt;
+        if (d) txt = utcText(d);
+        else if (/^\d+(\.\d+)?$/.test(v)) txt = utcText(new Date(parseFloat(v) * 1000)) + ' (epoch)';
+        else if (!v) txt = name === 'earliest' ? 'not set (all time)' : 'not set (now)';
+        else txt = '"' + v + '" is a relative time: Splunk works it out when the export starts';
+        $('.lx-utc-' + name).textContent = txt;
+      });
+      var off = offsetText(zoneOffsetMinutes(parseAbsoluteTime(field('earliest').value, zone()) || new Date(), zone()));
+      $('.lx-time-hint').textContent = 'Earliest / Latest: type a relative time (-7d@d, @d, now) or pick a date and time. Picked times are in ' +
+        (zone() || 'this computer\'s time zone' + (localZone ? ' (' + localZone + ')' : '')) + ', UTC' + off + '.';
+    }
     function syncPicker(picker) {
-      var d = parseAbsoluteTime(field(picker.getAttribute('data-for')).value);
-      picker.value = d ? localIso(d).slice(0, 16) : '';
+      var d = parseAbsoluteTime(field(picker.getAttribute('data-for')).value, zone());
+      picker.value = d ? zonedIso(d, zone()).slice(0, 16) : '';
     }
     var pickers = rootEl.querySelectorAll('.lx-dt');
     pickers.forEach(function (picker) {
       var text = field(picker.getAttribute('data-for'));
       picker.addEventListener('change', function () {
-        var d = parseAbsoluteTime(picker.value);
-        if (d) text.value = localIso(d);
+        var d = parseAbsoluteTime(picker.value, zone());
+        if (d) text.value = zonedIso(d, zone());
+        showUtc();
       });
-      text.addEventListener('input', function () { syncPicker(picker); });
+      text.addEventListener('input', function () { syncPicker(picker); showUtc(); });
     });
-    $('.lx-time-hint').textContent = 'Earliest / Latest: type a relative time (-7d@d, @d, now) or pick a date and time. Picked times are in this computer\'s time zone (UTC' + localIso(new Date()).slice(19) + ').';
+    // Changing the zone keeps the picked clock time and moves the instant.
+    tzSelect.addEventListener('change', function () {
+      pickers.forEach(function (picker) {
+        var d = parseAbsoluteTime(picker.value, zone());
+        if (d) field(picker.getAttribute('data-for')).value = zonedIso(d, zone());
+      });
+      showUtc();
+    });
 
     restoreSettings();
+    if (tzSelect.selectedIndex < 0) tzSelect.value = '';
     pickers.forEach(syncPicker);
+    showUtc();
     setRunning(false);
     btnEstimate.addEventListener('click', estimate);
     btnVerify.addEventListener('click', verify);
@@ -2308,6 +2396,9 @@
     localIso: localIso,
     parseAbsoluteTime: parseAbsoluteTime,
     toSplunkTime: toSplunkTime,
+    zonedIso: zonedIso,
+    zoneOffsetMinutes: zoneOffsetMinutes,
+    utcText: utcText,
     retry: retry,
     normalizeSearch: normalizeSearch,
     looksTransforming: looksTransforming,
