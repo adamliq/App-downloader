@@ -72,4 +72,11 @@ node --test tests/test_engine.mjs          # app engine: slicing, adaptive split
 node tests/e2e_browser.mjs                 # real dashboard UI in Chromium (needs Playwright)
 ```
 
+Stress tests (fault injection, pause storms, schema extremes, adaptive splitting, GB-scale volume with memory sampling) are in `tests/stress/`. Results are in [docs/STRESS_TEST.md](docs/STRESS_TEST.md).
+
+```bash
+node tests/stress/stress_engine.mjs                         # 14 scenarios, every row validated; SEED=n varies fault timing
+node tests/stress/volume_browser.mjs 2000000 jsonl 1        # rows, format, gzip
+```
+
 None of this has been run against a real Splunk instance yet. Before relying on it, do a small export against your stack and compare the row counts with `| stats count` over the same range.

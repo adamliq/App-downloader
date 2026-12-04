@@ -1,0 +1,159 @@
+// Volume / memory stress test of the real dashboard in headless Chromium.
+// Exports ROWS events (~600 B each as JSON) through the UI into a folder
+// (File System Access API, backed by OPFS), sampling the page's JS heap and
+// the renderer's RSS throughout, then verifies every row in the browser.
+//
+// Run: node tests/stress/volume_browser.mjs [rows=2000000] [format=jsonl] [gzip=1] [screenshot.png]
+import { spawn, execSync } from 'node:child_process';
+import { createRequire } from 'node:module';
+import path from 'node:path';
+import fs from 'node:fs';
+import os from 'node:os';
+import { fileURLToPath } from 'node:url';
+
+const require = createRequire(import.meta.url);
+const { chromium } = require('playwright');
+const here = path.dirname(fileURLToPath(import.meta.url));
+const ROWS = Number(process.argv[2] || 2_000_000);
+const FORMAT = process.argv[3] || 'jsonl';
+const GZIP = (process.argv[4] ?? '1') === '1';
+const SHOT = process.argv[5];
+const NOW = 1_700_000_000;
+
+const proc = spawn('python3', [path.join(here, '..', 'mock_splunkd.py'), '0'], { stdio: ['ignore', 'pipe', 'inherit'] });
+const origin = await new Promise((resolve) => proc.stdout.on('data', (d) => {
+  const m = /http:\/\/[\d.]+:\d+/.exec(String(d));
+  if (m) resolve(m[0]);
+}));
+await fetch(origin + '/_mock?' + new URLSearchParams({ reset: 1, maxresultrows: 50000, opts: JSON.stringify({ step: 1, pad: 400 }) }));
+
+function rendererRssMB() {
+  // Largest chromium renderer process (the page).
+  const out = execSync("ps -eo rss,args | grep -- '--type=renderer' | grep -v grep || true").toString();
+  return Math.max(0, ...out.trim().split('\n').filter(Boolean).map((l) => Number(l.trim().split(/\s+/)[0]) / 1024));
+}
+
+// A persistent (on-disk) profile, like a real user's browser. The default
+// Playwright context is incognito-like, where OPFS lives in memory.
+const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'lx-volume-profile-'));
+const browser = await chromium.launchPersistentContext(profile);
+const samples = [];
+try {
+  const page = browser.pages()[0] || await browser.newPage();
+  page.on('pageerror', (e) => console.error('PAGE ERROR', e));
+  let crashed = false;
+  page.on('crash', () => { crashed = true; console.error('\nRENDERER CRASHED'); });
+  page.on('console', (m) => { if (m.type() === 'error' || m.type() === 'warning') console.error('\nCONSOLE', m.type(), m.text()); });
+  await page.addInitScript(() => {
+    window.showDirectoryPicker = async () => (await navigator.storage.getDirectory()).getDirectoryHandle('volume', { create: true });
+  });
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send('Performance.enable');
+  await page.goto(origin.replace('127.0.0.1', 'localhost') + '/en-US/app/large_export/large_export');
+  await page.fill('textarea[name=search]', 'index=main');
+  await page.fill('input[name=earliest]', String(NOW - ROWS));
+  await page.fill('input[name=latest]', String(NOW));
+  await page.fill('input[name=slice]', '1d');
+  await page.fill('input[name=parallel]', '2');
+  await page.selectOption('select[name=format]', FORMAT);
+  await page.fill('input[name=maxBytes]', '256MB');
+  await page.fill('input[name=prefix]', 'vol');
+  if (!GZIP) await page.uncheck('input[name=gzip]');
+
+  const t0 = Date.now();
+  await page.click('.lx-start-folder');
+  let done = false;
+  while (!done) {
+    await new Promise((r) => setTimeout(r, 2000));
+    if (crashed) throw new Error('renderer crashed after ' + ((Date.now() - t0) / 1000).toFixed(0) + 's; last status: ' + (samples.at(-1) || {}).status);
+    const { metrics: pre } = await cdp.send('Performance.getMetrics');
+    const heapPre = pre.find((m) => m.name === 'JSHeapUsedSize').value / 1048576;
+    await cdp.send('HeapProfiler.collectGarbage'); // live (retained) heap, to spot leaks
+    const { metrics } = await cdp.send('Performance.getMetrics');
+    const heap = metrics.find((m) => m.name === 'JSHeapUsedSize').value / 1048576;
+    const status = await page.textContent('.lx-stats');
+    const log = await page.textContent('.lx-log');
+    samples.push({ t: (Date.now() - t0) / 1000, heapMB: heapPre, liveHeapMB: heap, rssMB: rendererRssMB(), status });
+    process.stderr.write(`\r${samples.at(-1).t.toFixed(0)}s heap=${heap.toFixed(0)}MB rss=${samples.at(-1).rssMB.toFixed(0)}MB  ${status}        `);
+    if (/Done:/.test(log)) done = true;
+    if (/ERROR|error/.test(log) && !done) throw new Error('export error: ' + log.split('\n').slice(-5).join(' | '));
+    if (Date.now() - t0 > 30 * 60 * 1000) throw new Error('timeout');
+  }
+  const secs = (Date.now() - t0) / 1000;
+  process.stderr.write('\n');
+  if (SHOT) await page.screenshot({ path: SHOT, fullPage: true });
+
+  // Verify in the page: stream every file back, count rows, check each seq exactly once.
+  const check = await page.evaluate(async ({ NOW, ROWS, FORMAT }) => {
+    const dir = await (await navigator.storage.getDirectory()).getDirectoryHandle('volume');
+    const seen = new Uint8Array(ROWS);
+    let rows = 0, dups = 0, bad = 0, files = 0, diskBytes = 0, manifest = null;
+    const names = [];
+    for await (const [name] of dir.entries()) names.push(name);
+    names.sort();
+    for (const name of names) {
+      const f = await (await dir.getFileHandle(name)).getFile();
+      if (name.endsWith('manifest.json')) { manifest = JSON.parse(await f.text()); continue; }
+      files++;
+      diskBytes += f.size;
+      let s = f.stream();
+      if (name.endsWith('.gz')) s = s.pipeThrough(new DecompressionStream('gzip'));
+      const reader = s.pipeThrough(new TextDecoderStream()).getReader();
+      let carry = '';
+      const re = FORMAT === 'jsonl' ? /"seq":"(\d+)"/ : /,(\d{10}),/;
+      let first = FORMAT === 'csv';
+      for (;;) {
+        const { done, value } = await reader.read();
+        const chunk = done ? carry + '\n' : carry + value;
+        const lines = chunk.split('\n');
+        carry = done ? '' : lines.pop();
+        for (const line of lines) {
+          if (!line) continue;
+          if (first) { first = false; continue; }
+          const m = re.exec(line);
+          if (!m) { bad++; continue; }
+          const i = Number(m[1]) - (NOW - ROWS);
+          if (i < 0 || i >= ROWS) { bad++; continue; }
+          if (seen[i]) dups++;
+          seen[i] = 1;
+          rows++;
+        }
+        if (done) break;
+      }
+    }
+    let missing = 0;
+    for (let i = 0; i < ROWS; i++) if (!seen[i]) missing++;
+    return { rows, dups, bad, missing, files, diskBytes, manifestRows: manifest && manifest.rows, uncompressed: manifest && manifest.bytes_uncompressed, maxPart: manifest && Math.max(...manifest.parts.map((p) => p.bytes_uncompressed)) };
+  }, { NOW, ROWS, FORMAT });
+
+  const heaps = samples.map((s) => s.heapMB);
+  const rss = samples.map((s) => s.rssMB);
+  const report = {
+    rows: ROWS, format: FORMAT, gzip: GZIP, seconds: secs,
+    rowsPerSec: Math.round(ROWS / secs),
+    uncompressedGB: +(check.uncompressed / 2 ** 30).toFixed(2),
+    onDiskMB: +(check.diskBytes / 2 ** 20).toFixed(1),
+    MBperSec: +(check.uncompressed / 2 ** 20 / secs).toFixed(1),
+    files: check.files, maxPartMB: +(check.maxPart / 2 ** 20).toFixed(1),
+    heapMB: { min: Math.round(Math.min(...heaps)), max: Math.round(Math.max(...heaps)), last: Math.round(heaps.at(-1)) },
+    rendererRssMB: { max: Math.round(Math.max(...rss)) },
+    liveHeapAfterGcMB: (() => {
+      const live = samples.map((s) => s.liveHeapMB);
+      const q = Math.max(1, live.length >> 2);
+      const avg = (a) => Math.round(a.reduce((x, y) => x + y, 0) / a.length);
+      return { firstQuarterAvg: avg(live.slice(0, q)), lastQuarterAvg: avg(live.slice(-q)), max: Math.round(Math.max(...live)) };
+    })(),
+    heapFirstHalfMaxMB: Math.round(Math.max(...heaps.slice(0, heaps.length >> 1))),
+    heapSecondHalfMaxMB: Math.round(Math.max(...heaps.slice(heaps.length >> 1))),
+    verify: { found: check.rows, missing: check.missing, duplicates: check.dups, unparseable: check.bad, continuationLines: FORMAT === 'csv' ? check.bad : undefined, manifestRows: check.manifestRows }
+  };
+  // CSV rows span two lines (the multivalue field holds a newline), so a line-based
+  // reader sees exactly one continuation line per row.
+  report.ok = check.rows === ROWS && !check.missing && !check.dups && check.bad === (FORMAT === 'csv' ? ROWS : 0) && check.manifestRows === ROWS && check.maxPart <= 256 * 2 ** 20;
+  console.log(JSON.stringify(report, null, 1));
+  process.exitCode = report.ok ? 0 : 1;
+} finally {
+  await browser.close();
+  proc.kill();
+  fs.rmSync(profile, { recursive: true, force: true });
+}

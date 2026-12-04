@@ -37,19 +37,54 @@ def parse_time(value, now):
     raise ValueError('mock cannot parse time %r' % value)
 
 
-def event_times(earliest, latest):
-    first = int(-(-earliest // STEP) * STEP)  # ceil to STEP
-    t = first
+# Stress-test knobs, set through GET /_mock?opts=<json>. Defaults keep the
+# behaviour the regular tests expect.
+DEFAULT_OPTS = {
+    'step': STEP,        # seconds between events
+    'pad': 0,            # extra bytes appended to _raw
+    'weird': False,      # hostile values: unicode, CR/LF, quotes, tabs, leading spaces
+    'wide': 0,           # number of extra fields f0..fN on every event
+    'drift': 0,          # each event gets one of N rotating field names (schema drift)
+    'huge_every': 0,     # every Nth event carries a 1 MB field
+    'gap_hours': 0,      # no events in hours where hour % gap_hours == 0
+    'burst': {},         # {"<epoch>": count}: many events with the same timestamp
+    'error_rate': 0.0,   # chance of 503/429 on status/results/dispatch
+    'reset_rate': 0.0,   # chance of dropping the connection without a response
+    'vanish_rate': 0.0,  # chance per results call that the job is gone (404)
+    'slow_polls': 1,     # status polls before a job reports DONE
+    'seed': 1,
+}
+
+
+def event_times(earliest, latest, opts=None):
+    o = opts or DEFAULT_OPTS
+    step = o['step']
+    t = int(-(-earliest // step) * step)  # ceil to step
     out = []
+    gap = o['gap_hours']
     while t < latest:
-        out.append(t)
-        t += STEP
-    out.reverse()  # newest first
+        if not (gap and (t // 3600) % gap == 0):
+            out.append((t, 0))
+        t += step
+    for ts, count in o['burst'].items():
+        ts = int(ts)
+        if earliest <= ts < latest:
+            out.extend((ts, j) for j in range(1, int(count) + 1))
+    out.sort(reverse=True)  # newest first
     return out
 
 
-def make_event(t):
-    n = t // STEP
+WEIRD = ['caf\u00e9 \U0001F600 \u05e9\u05dc\u05d5\u05dd', 'line1\r\nline2\nline3', '"quoted", and, commas',
+         ' leading and trailing ', 'tab\there', '=cmd|calc', '', 'back\\slash \\" mixed']
+
+
+def make_event(t, opts=None):
+    o = opts or DEFAULT_OPTS
+    j = 0
+    if isinstance(t, tuple):
+        t, j = t
+    step = o['step']
+    n = t // step
     ev = {
         '_time': datetime.fromtimestamp(t, timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.000+00:00'),
         '_raw': 'event %d status=%d msg="hello, \"world\""' % (n, 200 + n % 3),
@@ -61,6 +96,22 @@ def make_event(t):
     }
     if n % 5 == 0:
         ev['sparse'] = 'x' * (n % 3 + 1)
+    if j:
+        ev['seq'] = '%d.%d' % (n, j)
+    if o is DEFAULT_OPTS:
+        return ev
+    if o['pad']:
+        ev['_raw'] += ' pad=' + ('%d' % n * (o['pad'] // len(str(n)) + 1))[:o['pad']]
+    if o['weird']:
+        ev['weird'] = WEIRD[n % len(WEIRD)]
+        ev['_raw'] += ' ' + WEIRD[(n + 3) % len(WEIRD)]
+        ev['mv'] = ev['mv'] + [WEIRD[(n + 1) % len(WEIRD)]]
+    for i in range(o['wide']):
+        ev['f%d' % i] = '%d_%d' % (i, n)
+    if o['drift']:
+        ev['drift_%d' % (n % o['drift'])] = str(n)
+    if o['huge_every'] and n % o['huge_every'] == 0:
+        ev['huge'] = ('%d ' % n) * (1048576 // (len(str(n)) + 1))
     return ev
 
 
@@ -77,6 +128,10 @@ class State:
         self.require_csrf = True
         self.requests = []
         self.deleted = set()
+        self.opts = dict(DEFAULT_OPTS)
+        import random
+        self.rng = random.Random(1)
+        self.faults = {'error': 0, 'reset': 0, 'vanish': 0}
 
 
 STATE = State()
@@ -142,6 +197,12 @@ class Handler(BaseHTTPRequestHandler):
     def _control(self):
         q = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
         with STATE.lock:
+            if q.get('reset'):
+                STATE.opts = dict(DEFAULT_OPTS)
+                STATE.job_cap = None
+                STATE.maxresultrows = 1000
+                STATE.faults = {'error': 0, 'reset': 0, 'vanish': 0}
+                STATE.requests = []
             if 'job_cap' in q:
                 STATE.job_cap = int(q['job_cap']) or None
             if 'fail_results_once' in q:
@@ -150,8 +211,13 @@ class Handler(BaseHTTPRequestHandler):
                 STATE.maxresultrows = int(q['maxresultrows'])
             if q.get('drop_jobs'):
                 STATE.jobs.clear()
+            if 'opts' in q:
+                STATE.opts.update(json.loads(q['opts']))
+                import random
+                STATE.rng = random.Random(STATE.opts['seed'])
             info = {'jobs': sorted(STATE.jobs), 'deleted': sorted(STATE.deleted), 'requests': len(STATE.requests),
-                    'dispatches': sum(1 for r in STATE.requests if r[1] == 'search/jobs' and r[2].get('exec_mode') == 'normal')}
+                    'dispatches': sum(1 for r in STATE.requests if r[1] == 'search/jobs' and r[2].get('exec_mode') == 'normal'),
+                    'faults': STATE.faults}
         self._send(200, info)
 
     def _static(self, name):
@@ -184,6 +250,17 @@ class Handler(BaseHTTPRequestHandler):
         p = self._params()
         with STATE.lock:
             STATE.requests.append((self.command, rel, p))
+            o = STATE.opts
+            chaos = self.command != 'DELETE' and not (rel == 'search/jobs' and p.get('exec_mode') == 'oneshot')
+            roll = STATE.rng.random() if chaos else 1.0
+        if roll < o['reset_rate']:
+            STATE.faults['reset'] += 1
+            self.close_connection = True
+            self.connection.shutdown(2)
+            return
+        if roll < o['reset_rate'] + o['error_rate']:
+            STATE.faults['error'] += 1
+            return self._err(503 if roll * 1000 % 2 < 1 else 429, 'injected fault')
         if rel == 'search/jobs' and self.command == 'POST':
             return self._create_job(p)
         if rel in ('search/v2/jobs/export', 'search/jobs/export') and self.command == 'POST':
@@ -210,7 +287,7 @@ class Handler(BaseHTTPRequestHandler):
             if 'addinfo' not in p.get('search', ''):
                 return self._err(400, 'mock only supports addinfo oneshots')
             return self._send(200, {'results': [{'info_min_time': '%.3f' % e, 'info_max_time': '%.3f' % l}]})
-        times = event_times(e, l)
+        times = event_times(e, l, STATE.opts)
         finalized = False
         max_count = int(p.get('max_count') or 10000)
         caps = [max_count] + ([STATE.job_cap] if STATE.job_cap else [])
@@ -225,7 +302,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _status(self, sid, job):
         job['polls'] += 1
-        done = job['polls'] >= 2
+        done = job['polls'] > STATE.opts['slow_polls']
         content = {
             'sid': sid,
             'dispatchState': 'DONE' if done else 'RUNNING',
@@ -241,10 +318,19 @@ class Handler(BaseHTTPRequestHandler):
             return self._err(503, 'temporarily unavailable')
         if p.get('output_mode') != 'json_rows':
             return self._err(400, 'mock supports json_rows only')
+        with STATE.lock:
+            vanish = STATE.rng.random() < STATE.opts['vanish_rate']
+        if vanish:
+            STATE.faults['vanish'] += 1
+            for sid, j in list(STATE.jobs.items()):
+                if j is job:
+                    STATE.jobs.pop(sid, None)
+            return self._err(404, 'Unknown sid.')
         offset = int(p.get('offset', 0))
         count = int(p.get('count', 100)) or STATE.maxresultrows
         count = min(count, STATE.maxresultrows)
-        events = [make_event(t) for t in job['times'][offset:offset + count]]
+        opts = STATE.opts
+        events = [make_event(t, opts) for t in job['times'][offset:offset + count]]
         wanted = p.get('f')
         if wanted:
             fields = [wanted] if isinstance(wanted, str) else wanted
@@ -255,12 +341,13 @@ class Handler(BaseHTTPRequestHandler):
                     if k not in fields:
                         fields.append(k)
         rows = [[ev.get(f) for f in fields] for ev in events]
-        self._send(200, {'preview': False, 'init_offset': offset, 'messages': [], 'fields': fields, 'rows': rows})
+        self._send(200, json.dumps({'preview': False, 'init_offset': offset, 'messages': [], 'fields': fields, 'rows': rows},
+                                   ensure_ascii=False).encode('utf-8'))
 
     def _export(self, p):
         e = parse_time(p.get('earliest_time'), STATE.now) if p.get('earliest_time') else 0.0
         l = parse_time(p.get('latest_time'), STATE.now)
-        times = event_times(e, l)
+        times = [t for t, _ in event_times(e, l)]
         self.send_response(200)
         self.send_header('Content-Type', 'application/json')
         self.send_header('Transfer-Encoding', 'chunked')

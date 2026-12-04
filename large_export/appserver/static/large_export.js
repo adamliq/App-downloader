@@ -34,7 +34,8 @@
   'use strict';
 
   var VERSION = '1.0.0';
-  var CHECKPOINT_KEY = 'large_export:checkpoint:v1';
+  var CHECKPOINT_VERSION = 2;
+  var CHECKPOINT_KEY = 'large_export:checkpoint:v2';
   var INTERNAL_KEEP = { _time: true, _raw: true };
   var TRANSFORMING_RE = /\|\s*(stats|chart|timechart|top|rare|dedup|sort|head|tail|transaction|eventstats|streamstats|join|append|appendcols|tstats|inputlookup|rest|dbinspect|metadata|geostats|xyseries|untable)\b/i;
 
@@ -140,6 +141,20 @@
   }
 
   function isAbort(e) { return e && e.name === 'AbortError'; }
+
+  /** Rejects if `promise` has not settled within `ms` (0 = no limit). */
+  function withTimeout(promise, ms, what) {
+    if (!ms) return promise;
+    var t;
+    var timeout = new Promise(function (_, reject) {
+      t = setTimeout(function () {
+        var e = new Error(what + ' did not finish within ' + (ms >= 10000 ? Math.round(ms / 1000) : ms / 1000) + 's. The disk or folder may be stalled or full.');
+        e.name = 'StallError';
+        reject(e);
+      }, ms);
+    });
+    return Promise.race([promise, timeout]).then(function (v) { clearTimeout(t); return v; }, function (e) { clearTimeout(t); throw e; });
+  }
 
   async function retry(fn, opts) {
     opts = opts || {};
@@ -282,6 +297,7 @@
     this.fixedFields = opts.fieldList && opts.fieldList.length ? opts.fieldList.slice() : null;
     this.nextIndex = opts.startIndex || 1;
     this.onClose = opts.onClose || function () {};
+    this.ioTimeout = opts.ioTimeoutMs === undefined ? 120000 : opts.ioTimeoutMs;
     this.encoder = new TextEncoder();
     this.current = null; // { index, name, sink, rows, bytes, header, buf, bufBytes }
     this.uncommittedRows = 0;
@@ -316,7 +332,7 @@
     for (var i = 0; i < c.buf.length; i++) { merged.set(c.buf[i], o); o += c.buf[i].length; }
     c.buf = [];
     c.bufBytes = 0;
-    await c.sink.write(merged);
+    await withTimeout(Promise.resolve(c.sink.write(merged)), this.ioTimeout, 'Writing to ' + c.name);
   };
 
   /** Close (commit) the current part. `position` is where the next unwritten row is. */
@@ -324,7 +340,7 @@
     var c = this.current;
     if (!c) return null;
     await this._flush();
-    await c.sink.close();
+    await withTimeout(Promise.resolve(c.sink.close()), this.ioTimeout, 'Saving ' + c.name);
     this.current = null;
     this.uncommittedRows = 0;
     var info = { index: c.index, file: c.name, rows: c.rows, bytes_uncompressed: c.bytes, header: c.header || undefined, first: c.first, next: position };
@@ -339,7 +355,7 @@
     this.current = null;
     this.uncommittedRows = 0;
     this.nextIndex = c.index; // re-use the number on resume
-    try { await c.sink.abort(); } catch (ignore) { /* noop */ }
+    try { await withTimeout(Promise.resolve(c.sink.abort()), 10000, 'Discarding ' + c.name); } catch (ignore) { /* noop */ }
   };
 
   PartManager.prototype._columns = function (fields) {
@@ -429,6 +445,7 @@
     this.doc = opts.document;
     this.fetch = opts.fetch || fetch.bind(typeof window !== 'undefined' ? window : globalThis);
     this.pollMs = opts.pollMs || 1000;
+    this.retryDelayMs = opts.retryDelayMs;
   }
 
   SplunkWebApi.prototype._url = function (path, params) {
@@ -509,7 +526,7 @@
   SplunkWebApi.prototype.waitForJob = async function (sid, onTick, signal) {
     var delay = this.pollMs;
     for (;;) {
-      var c = await retry(this.getJob.bind(this, sid, signal), { signal: signal });
+      var c = await retry(this.getJob.bind(this, sid, signal), { signal: signal, baseDelay: this.retryDelayMs });
       if (c.isFailed || c.dispatchState === 'FAILED') {
         var msgs = (c.messages && (c.messages.fatal || c.messages.error)) || [];
         throw new Error('Search job ' + sid + ' failed: ' + (Array.isArray(msgs) ? msgs.join('; ') : String(msgs)));
@@ -589,8 +606,14 @@
 
   /**
    * Run (or resume) an export.
-   * ctx: { api, sinkFactory, config, checkpoints, resumeFrom?, signal?, log?(level,msg), onProgress?(p) }
+   * ctx: { api, sinkFactory, config, checkpoints, resumeFrom?, signal?, log?(level,msg),
+   *        onProgress?(p), retryDelayMs?, ioTimeoutMs? }
    * Resolves with the manifest object.
+   *
+   * Slices are generated lazily from a time grid (min, max, step). Only a
+   * small window of upcoming slices exists at any time, so memory and the
+   * checkpoint stay small even for a year of 1-minute slices. When a job is
+   * truncated, the head slice is replaced by its two halves.
    */
   async function runExport(ctx) {
     var api = ctx.api;
@@ -598,45 +621,82 @@
     var progress = ctx.onProgress || function () {};
     var checkpoints = ctx.checkpoints || memoryCheckpoints();
     var signal = ctx.signal;
+    var rOpts = { signal: signal, log: log, baseDelay: ctx.retryDelayMs };
     var state;
 
     function checkAbort() { if (signal && signal.aborted) throw abortError(); }
 
     if (ctx.resumeFrom) {
+      if (ctx.resumeFrom.version !== CHECKPOINT_VERSION) throw new Error('This checkpoint was written by an incompatible version of the app; discard it and start again.');
       state = JSON.parse(JSON.stringify(ctx.resumeFrom));
-      log('info', 'Resuming export "' + state.config.prefix + '" at slice ' + (state.resume.slice + 1) + '/' + state.slices.length + ', row offset ' + state.resume.offset + ', next part #' + state.nextPart);
+      log('info', 'Resuming export "' + state.config.prefix + '": ' + state.slicesDone + ' slice(s) done, row offset ' + state.resume.offset + ', next file #' + (state.parts.length + 1));
     } else {
       var cfg = normalizeConfig(ctx.config);
-      var slices;
+      state = {
+        version: CHECKPOINT_VERSION, tool: 'large_export', toolVersion: VERSION,
+        config: cfg, grid: null, gridNext: 0, window: [],
+        resume: { offset: 0, sid: null },
+        parts: [], warnings: [], warningCount: 0, slicesDone: 0,
+        startedAt: new Date().toISOString()
+      };
       if (cfg.sid) {
-        slices = [{ existingSid: cfg.sid }];
+        state.window = [{ existingSid: cfg.sid }];
         log('info', 'Exporting results of existing job ' + cfg.sid);
       } else {
-        var range = await retry(function () { return api.resolveRange(cfg.earliest, cfg.latest, signal); }, { signal: signal, log: log });
+        var range = await retry(function () { return api.resolveRange(cfg.earliest, cfg.latest, signal); }, rOpts);
         if (!(range.min > 0)) throw new Error('The time range must have a bounded earliest time (got "all time"). Set Earliest, e.g. -30d@d.');
-        slices = planSlices(range.min, range.max, cfg.sliceSec);
-        log('info', 'Time range ' + new Date(range.min * 1000).toISOString() + ' -> ' + new Date(range.max * 1000).toISOString() + ' split into ' + slices.length + ' slice(s)');
-        if (cfg.sliceSec > 0 && slices.length > 1 && looksTransforming(cfg.search)) {
+        if (!(range.max > range.min)) throw new Error('Empty time range (earliest >= latest)');
+        state.grid = { min: range.min, max: range.max, step: cfg.sliceSec > 0 ? cfg.sliceSec : 0 };
+        state.gridNext = range.min;
+        var n = state.grid.step ? Math.ceil((range.max - range.min) / state.grid.step) : 1;
+        log('info', 'Time range ' + new Date(range.min * 1000).toISOString() + ' -> ' + new Date(range.max * 1000).toISOString() + ' split into ' + n.toLocaleString() + ' slice(s)');
+        if (n > 1 && looksTransforming(cfg.search)) {
           log('warn', 'The search looks like it contains a transforming/ordering command. Each time slice is a separate search, so stats/sort/dedup/head results are computed per slice. Set Slice size to 0 if you need one global result.');
         }
       }
-      state = {
-        version: 1, tool: 'large_export', toolVersion: VERSION,
-        config: cfg, slices: slices,
-        resume: { slice: 0, offset: 0, sid: null },
-        nextPart: 1, parts: [], warnings: [],
-        startedAt: new Date().toISOString()
-      };
     }
 
     var cfg2 = state.config;
-    var slices2 = state.slices;
-    var committedRows = state.parts.reduce(function (a, p) { return a + p.rows; }, 0);
-    var committedBytes = state.parts.reduce(function (a, p) { return a + p.bytes_uncompressed; }, 0);
+    var grid = state.grid;
+    var win = state.window;          // upcoming slices; win[0] is the current one
+    var committedRows = 0, committedBytes = 0;
+    state.parts.forEach(function (p) { committedRows += p[0]; committedBytes += p[1]; });
     var startTime = Date.now();
     var rowsThisRun = 0;
+    var checkpointBroken = false;
 
-    function warn(msg) { state.warnings.push(msg); log('warn', msg); }
+    function warn(msg) {
+      state.warningCount++;
+      if (state.warnings.length < 500) state.warnings.push(msg);
+      log('warn', msg);
+    }
+
+    function nextGridSlice() {
+      if (!grid || state.gridNext >= grid.max) return null;
+      var e = state.gridNext;
+      var l = grid.step ? Math.min(grid.max, e + grid.step) : grid.max;
+      state.gridNext = l;
+      return { earliest: e, latest: l };
+    }
+
+    function fill() {
+      while (win.length < cfg2.parallel) {
+        var s = nextGridSlice();
+        if (!s) break;
+        win.push(s);
+      }
+    }
+
+    function saveCheckpoint() {
+      try {
+        checkpoints.save(state);
+      } catch (e) {
+        if (!checkpointBroken) {
+          checkpointBroken = true;
+          warn('Could not save the resume checkpoint (' + e.message + '). The export continues, but cannot be resumed if interrupted.');
+        }
+      }
+    }
 
     var pm = new PartManager({
       sinkFactory: ctx.sinkFactory,
@@ -647,14 +707,14 @@
       maxBytes: cfg2.maxBytes,
       dropInternal: cfg2.dropInternal,
       fieldList: cfg2.fieldList,
-      startIndex: state.nextPart,
+      ioTimeoutMs: ctx.ioTimeoutMs,
+      startIndex: state.parts.length + 1,
       onClose: function (info, pos) {
-        state.parts.push(info);
-        state.nextPart = info.index + 1;
-        state.resume = pos;
+        state.parts.push([info.rows, info.bytes_uncompressed]);
+        state.resume = { offset: pos.offset, sid: pos.sid };
         committedRows += info.rows;
         committedBytes += info.bytes_uncompressed;
-        checkpoints.save(state);
+        saveCheckpoint();
         log('info', 'Wrote ' + info.file + ' (' + info.rows.toLocaleString() + ' rows, ' + formatBytes(info.bytes_uncompressed) + ' uncompressed)');
       }
     });
@@ -663,14 +723,42 @@
       var openRows = pm.current ? pm.current.rows : 0;
       var openBytes = pm.current ? pm.current.bytes : 0;
       var elapsed = (Date.now() - startTime) / 1000;
+      var cur = win[0];
+      var fraction = 1;
+      if (grid && cur && !cur.existingSid) {
+        var within = extra && extra.sliceTotal ? (extra.sliceRows || 0) / extra.sliceTotal : 0;
+        fraction = (cur.earliest - grid.min + within * (cur.latest - cur.earliest)) / (grid.max - grid.min);
+      } else if (cur && extra && extra.sliceTotal) {
+        fraction = (extra.sliceRows || 0) / extra.sliceTotal;
+      } else if (cur) {
+        fraction = 0;
+      }
+      var remaining = grid && grid.step ? Math.ceil(Math.max(0, grid.max - state.gridNext) / grid.step) : 0;
       var p = {
-        slice: Math.min(cursor.slice, slices2.length), slices: slices2.length,
+        fraction: Math.max(0, Math.min(1, fraction)),
+        slicesDone: state.slicesDone,
+        slicesTotal: state.slicesDone + win.length + remaining,
         rows: committedRows + openRows, bytes: committedBytes + openBytes,
         parts: state.parts.length + (pm.current ? 1 : 0),
         rowsPerSec: elapsed > 0 ? rowsThisRun / elapsed : 0
       };
       if (extra) Object.keys(extra).forEach(function (k) { p[k] = extra[k]; });
       progress(p);
+    }
+
+    async function dispatchSlice(slice) {
+      var sid = await retry(function () {
+        return api.dispatch({ search: cfg2.search, earliest: slice.earliest, latest: slice.latest, maxCount: cfg2.maxCount, allFields: cfg2.allFields, ttl: cfg2.ttl }, signal);
+      }, rOpts);
+      try {
+        var job = await api.waitForJob(sid, function (c) {
+          if (slice === win[0]) emitProgress({ phase: 'searching', jobProgress: c.doneProgress });
+        }, signal);
+        return { sid: sid, job: job, owned: true, reused: false };
+      } catch (e) {
+        api.deleteJob(sid).catch(function () {});
+        throw e;
+      }
     }
 
     async function acquire(slice, reuseSid) {
@@ -686,24 +774,15 @@
           if (isAbort(e)) throw e;
         }
       }
-      var sid = await retry(function () {
-        return api.dispatch({ search: cfg2.search, earliest: slice.earliest, latest: slice.latest, maxCount: cfg2.maxCount, allFields: cfg2.allFields, ttl: cfg2.ttl }, signal);
-      }, { signal: signal, log: log });
-      try {
-        var job = await api.waitForJob(sid, function (c) {
-          if (slice === slices2[cursor.slice]) emitProgress({ phase: 'searching', jobProgress: c.doneProgress });
-        }, signal);
-        return { sid: sid, job: job, owned: true, reused: false };
-      } catch (e) {
-        api.deleteJob(sid).catch(function () {});
-        throw e;
-      }
+      return dispatchSlice(slice);
     }
 
-    var cursor = { slice: state.resume.slice, offset: state.resume.offset, sid: state.resume.sid };
     var inflight = new Map();
     var inAddPage = false;
-    var finished = false;
+    var cursor = { offset: state.resume.offset, sid: state.resume.sid };
+    // Checkpoint right away, so a failure before the first file is saved can
+    // still be resumed (without re-resolving the time range).
+    if (!ctx.resumeFrom) saveCheckpoint();
 
     function launch(slice, reuseSid) {
       if (inflight.has(slice)) return;
@@ -712,16 +791,21 @@
       inflight.set(slice, p);
     }
 
+    function sliceLabel(s) {
+      if (s.existingSid) return 'job ' + s.existingSid;
+      return 'slice ' + (state.slicesDone + 1) + ' [' + new Date(s.earliest * 1000).toISOString() + ' .. ' + new Date(s.latest * 1000).toISOString() + ')';
+    }
+
     try {
-      var i = cursor.slice;
       var skip = cursor.offset;
       var reuseSid = cursor.sid;
-      while (i < slices2.length) {
+      fill();
+      while (win.length) {
         checkAbort();
-        launch(slices2[i], reuseSid);
-        for (var k = i + 1; k < Math.min(slices2.length, i + cfg2.parallel); k++) launch(slices2[k], null);
+        launch(win[0], reuseSid);
+        for (var k = 1; k < Math.min(win.length, cfg2.parallel); k++) launch(win[k], null);
 
-        var s = slices2[i];
+        var s = win[0];
         emitProgress({ phase: 'searching' });
         var res;
         try { res = await inflight.get(s); } finally { inflight.delete(s); }
@@ -729,93 +813,111 @@
 
         var job = res.job;
         var total = parseInt(job.resultCount, 10) || 0;
-        var truncated = job.isFinalized === true || job.isFinalized === 1 || job.isFinalized === '1' ||
-          (cfg2.maxCount > 0 && total >= cfg2.maxCount);
-        var label = s.existingSid ? 'job ' + s.existingSid : 'slice ' + (i + 1) + '/' + slices2.length + ' [' + new Date(s.earliest * 1000).toISOString() + ' .. ' + new Date(s.latest * 1000).toISOString() + ')';
+        var finalized = job.isFinalized === true || job.isFinalized === 1 || job.isFinalized === '1';
+        var truncated = finalized || (cfg2.maxCount > 0 && total >= cfg2.maxCount);
+        var label = sliceLabel(s);
 
         if (truncated && !s.existingSid && skip === 0 && (s.latest - s.earliest) / 2 >= cfg2.minSliceSec) {
           var mid = s.earliest + Math.floor((s.latest - s.earliest) / 2);
-          log('warn', label + ' hit the result limit (' + total.toLocaleString() + ' results' + (job.isFinalized ? ', finalized' : '') + '); splitting it in two and retrying');
+          log('warn', label + ' hit the result limit (' + total.toLocaleString() + ' results' + (finalized ? ', finalized' : '') + '); splitting it in two and retrying');
           if (res.owned) api.deleteJob(res.sid).catch(function () {});
-          slices2.splice(i, 1, { earliest: s.earliest, latest: mid }, { earliest: mid, latest: s.latest });
+          win.splice(0, 1, { earliest: s.earliest, latest: mid }, { earliest: mid, latest: s.latest });
+          reuseSid = null;
           continue;
         }
-        if (truncated) warn(label + ' may be truncated (' + total.toLocaleString() + ' results, max_count=' + cfg2.maxCount + ', finalized=' + !!job.isFinalized + '). Use a smaller slice or raise max_count.');
+        if (truncated) warn(label + ' may be truncated (' + total.toLocaleString() + ' results, max_count=' + cfg2.maxCount + ', finalized=' + finalized + '). Use a smaller slice or raise max_count.');
         if (skip > 0 && !res.reused) {
           warn(label + ': the original job expired, so the slice was re-run and its first ' + skip.toLocaleString() + ' rows skipped. This is exact only if the search returns rows in a stable order.');
         }
 
         log('info', label + ': ' + total.toLocaleString() + ' results' + (skip ? ' (resuming at row ' + skip.toLocaleString() + ')' : ''));
         var offset = skip;
-        cursor = { slice: i, offset: offset, sid: res.sid };
+        var recoveries = 0;
+        cursor = { offset: offset, sid: res.sid };
         while (offset < total) {
           checkAbort();
-          var page = await retry(function () { return api.fetchPage(res.sid, offset, cfg2.pageSize, cfg2.fieldList, signal); }, { signal: signal, log: log });
+          var page;
+          try {
+            page = await retry(function () { return api.fetchPage(res.sid, offset, cfg2.pageSize, cfg2.fieldList, signal); }, rOpts);
+          } catch (e) {
+            // The job disappeared (TTL expiry, deleted by an admin, search head
+            // restart). Re-run the slice and carry on from the same row.
+            if (e.status !== 404 || !res.owned || recoveries >= 3) throw e;
+            recoveries++;
+            warn(label + ': the search job disappeared at row ' + offset.toLocaleString() + ' (' + e.message + '); re-running the slice and skipping the rows already written. This is exact only if the search returns rows in a stable order.');
+            res = await dispatchSlice(s);
+            var newTotal = parseInt(res.job.resultCount, 10) || 0;
+            if (newTotal !== total) warn(label + ': the re-run returned ' + newTotal.toLocaleString() + ' results instead of ' + total.toLocaleString() + '.');
+            total = newTotal;
+            cursor = { offset: offset, sid: res.sid };
+            continue;
+          }
           if (!page.rows.length) {
             warn(label + ': Splunk returned no rows at offset ' + offset + ' of ' + total + '; continuing with next slice');
             break;
           }
           var base = offset;
-          var sliceIdx = i;
           var sid = res.sid;
           inAddPage = true;
-          await pm.addPage(page.fields, page.rows, function (r) { return { slice: sliceIdx, offset: base + r, sid: sid }; });
+          await pm.addPage(page.fields, page.rows, function (r) { return { offset: base + r, sid: sid }; });
           inAddPage = false;
           offset += page.rows.length;
           rowsThisRun += page.rows.length;
-          cursor = { slice: i, offset: offset, sid: res.sid };
+          cursor = { offset: offset, sid: res.sid };
           emitProgress({ phase: 'downloading', sliceRows: offset, sliceTotal: total });
         }
         if (res.owned) api.deleteJob(res.sid).catch(function () {});
-        i++;
+        win.shift();
+        state.slicesDone++;
+        fill();
         skip = 0;
         reuseSid = null;
-        cursor = { slice: i, offset: 0, sid: null };
+        cursor = { offset: 0, sid: null };
       }
-
       await pm.close(cursor);
-      finished = true;
     } catch (err) {
-      // Cancel jobs dispatched ahead.
+      // Delete the jobs dispatched ahead (the current one is kept so a resume can reuse it).
+      var pending = [];
       inflight.forEach(function (p) {
-        p.then(function (r) { if (r.owned) api.deleteJob(r.sid).catch(function () {}); }, function () {});
+        pending.push(p.then(function (r) { if (r.owned) return api.deleteJob(r.sid).catch(function () {}); }, function () {}));
       });
+      var cleanup = Promise.all(pending);
       if (inAddPage) {
         await pm.abort();
       } else {
         try {
           if (pm.current) await pm.close(cursor);
-          else { state.resume = cursor; checkpoints.save(state); }
+          else { state.resume = cursor; saveCheckpoint(); }
         } catch (e2) {
           log('error', 'Could not finalize the open part: ' + e2.message);
           await pm.abort();
         }
       }
+      await Promise.race([cleanup, new Promise(function (r) { setTimeout(r, 5000); })]);
       throw err;
     }
 
-    if (finished) {
-      var manifest = {
-        tool: 'large_export', version: VERSION,
-        search: cfg2.search || null, sid: cfg2.sid || null,
-        earliest: cfg2.earliest || null, latest: cfg2.latest || null,
-        format: cfg2.format, gzip: cfg2.gzip,
-        slices: slices2.length,
-        rows: state.parts.reduce(function (a, p) { return a + p.rows; }, 0),
-        bytes_uncompressed: state.parts.reduce(function (a, p) { return a + p.bytes_uncompressed; }, 0),
-        parts: state.parts.map(function (p) { return { file: p.file, rows: p.rows, bytes_uncompressed: p.bytes_uncompressed }; }),
-        warnings: state.warnings,
-        startedAt: state.startedAt,
-        finishedAt: new Date().toISOString()
-      };
-      var ms = await ctx.sinkFactory.open(cfg2.prefix + '_manifest.json');
-      await ms.write(new TextEncoder().encode(JSON.stringify(manifest, null, 2) + '\n'));
-      await ms.close();
-      checkpoints.clear();
-      emitProgress({ phase: 'done' });
-      log('info', 'Done: ' + manifest.rows.toLocaleString() + ' rows in ' + manifest.parts.length + ' file(s)');
-      return manifest;
-    }
+    var manifest = {
+      tool: 'large_export', version: VERSION,
+      search: cfg2.search || null, sid: cfg2.sid || null,
+      earliest: cfg2.earliest || null, latest: cfg2.latest || null,
+      format: cfg2.format, gzip: cfg2.gzip,
+      slices: state.slicesDone,
+      rows: committedRows,
+      bytes_uncompressed: committedBytes,
+      parts: state.parts.map(function (p, i) { return { file: pm.fileName(i + 1), rows: p[0], bytes_uncompressed: p[1] }; }),
+      warnings: state.warnings,
+      warningCount: state.warningCount,
+      startedAt: state.startedAt,
+      finishedAt: new Date().toISOString()
+    };
+    var ms = await ctx.sinkFactory.open(cfg2.prefix + '_manifest.json');
+    await ms.write(new TextEncoder().encode(JSON.stringify(manifest, null, 2) + '\n'));
+    await ms.close();
+    checkpoints.clear();
+    emitProgress({ phase: 'done' });
+    log('info', 'Done: ' + manifest.rows.toLocaleString() + ' rows in ' + manifest.parts.length + ' file(s)');
+    return manifest;
   }
 
   // ------------------------------------------------------------------
@@ -921,11 +1023,10 @@
 
     function onProgress(p) {
       statusEl.hidden = false;
-      var frac = p.slices ? (p.slice + (p.sliceTotal ? (p.sliceRows || 0) / p.sliceTotal : 0)) / p.slices : 0;
-      if (p.phase === 'done') frac = 1;
+      var frac = p.phase === 'done' ? 1 : p.fraction;
       barEl.style.width = (Math.min(1, frac) * 100).toFixed(1) + '%';
       statsEl.textContent = [
-        'Slice ' + Math.min(p.slice + 1, p.slices) + ' / ' + p.slices + (p.phase ? ' (' + p.phase + (p.jobProgress !== undefined && p.phase === 'searching' ? ' ' + Math.round(p.jobProgress * 100) + '%' : '') + ')' : ''),
+        'Slices ' + p.slicesDone.toLocaleString() + ' / ' + p.slicesTotal.toLocaleString() + ' done' + (p.phase ? ' (' + p.phase + (p.jobProgress !== undefined && p.phase === 'searching' ? ' ' + Math.round(p.jobProgress * 100) + '%' : '') + ')' : ''),
         p.rows.toLocaleString() + ' rows',
         formatBytes(p.bytes) + ' uncompressed',
         p.parts + ' file(s)',
@@ -970,12 +1071,14 @@
 
     function showResume() {
       var cp = checkpoints.load();
+      if (cp && cp.version !== CHECKPOINT_VERSION) { checkpoints.clear(); cp = null; }
       if (!cp || !cp.config) { resumeEl.hidden = true; resumeEl.innerHTML = ''; return; }
       resumeEl.hidden = false;
       resumeEl.innerHTML = '';
       var txt = doc.createElement('span');
-      var rows = cp.parts.reduce(function (a, p) { return a + p.rows; }, 0);
-      txt.textContent = 'An unfinished export "' + cp.config.prefix + '" can be resumed: ' + cp.parts.length + ' file(s), ' + rows.toLocaleString() + ' rows saved, at slice ' + (cp.resume.slice + 1) + ' of ' + cp.slices.length + '. Choose the same folder (or keep the parts you already downloaded). ';
+      var rows = cp.parts.reduce(function (a, p) { return a + p[0]; }, 0);
+      var at = cp.window && cp.window[0] && cp.window[0].earliest ? ', continuing from ' + new Date(cp.window[0].earliest * 1000).toISOString() : '';
+      txt.textContent = 'An unfinished export "' + cp.config.prefix + '" can be resumed: ' + cp.parts.length + ' file(s), ' + rows.toLocaleString() + ' rows saved' + at + '. Choose the same folder (or keep the parts you already downloaded). ';
       resumeEl.appendChild(txt);
       if (hasFolderApi) {
         var b1 = doc.createElement('button');
@@ -992,8 +1095,19 @@
       var b3 = doc.createElement('button');
       b3.className = 'btn';
       b3.textContent = 'Discard';
-      b3.addEventListener('click', function () { checkpoints.clear(); showResume(); });
+      b3.addEventListener('click', function () {
+        // The job of an interrupted slice is kept alive for resuming; free it.
+        if (cp.resume && cp.resume.sid) makeApi(cp.config.app).deleteJob(cp.resume.sid).catch(function () {});
+        checkpoints.clear();
+        showResume();
+      });
       resumeEl.appendChild(b3);
+    }
+
+    function makeApi(app) {
+      return (opts.apiFactory || function (o) { return new SplunkWebApi(o); })({
+        base: opts.base || splunkWebBase(win.location), app: app, document: doc
+      });
     }
 
     async function start(kind, resumeFrom) {
@@ -1002,7 +1116,9 @@
         if (!resumeFrom) {
           cfg = readConfig();
           if (cfg.gzip && !hasGzip) cfg.gzip = false;
-          if (checkpoints.load() && !win.confirm('Starting a new export discards the unfinished one. Continue?')) return;
+          var old = checkpoints.load();
+        if (old && !win.confirm('Starting a new export discards the unfinished one. Continue?')) return;
+        if (old && old.resume && old.resume.sid) makeApi(old.config.app).deleteJob(old.resume.sid).catch(function () {});
         } else if (resumeFrom.config.gzip && !hasGzip) {
           throw new Error('This export used gzip, which this browser cannot do');
         }
@@ -1013,11 +1129,7 @@
         } else {
           sinkFactory = (opts.downloadSinkFactory || downloadSinkFactory)(doc);
         }
-        var api = (opts.apiFactory || function (o) { return new SplunkWebApi(o); })({
-          base: opts.base || splunkWebBase(win.location),
-          app: (resumeFrom ? resumeFrom.config.app : cfg.app),
-          document: doc
-        });
+        var api = makeApi(resumeFrom ? resumeFrom.config.app : cfg.app);
         controller = new AbortController();
         setRunning(true);
         logEl.textContent = '';
