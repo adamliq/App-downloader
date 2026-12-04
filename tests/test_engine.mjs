@@ -289,3 +289,59 @@ test('byte counts and JSON lines are exact for non-ASCII rows', async () => {
     assert.equal(n, 500);
   }
 });
+
+test('retry: HTTP errors are limited by attempts, network errors by time, and offline time does not count', async () => {
+  const quietOpts = { baseDelay: 2 };
+  let calls = 0;
+  const http = () => { calls++; const e = new Error('HTTP 503'); e.status = 503; e.retryable = true; throw e; };
+  await assert.rejects(LX.retry(http, quietOpts), /503/);
+  assert.equal(calls, 5);
+
+  calls = 0;
+  const net = () => { calls++; const e = new Error('Network error: reset'); e.retryable = true; throw e; };
+  const t0 = Date.now();
+  await assert.rejects(LX.retry(net, { baseDelay: 2, networkPatienceMs: 80 }), /Network error/);
+  assert.ok(Date.now() - t0 >= 80);
+  assert.ok(calls > 5, 'kept trying for the whole window, got ' + calls);
+
+  // Offline for longer than the patience window, then back: must succeed.
+  const saved = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  const nav = { onLine: false };
+  Object.defineProperty(globalThis, 'navigator', { value: nav, configurable: true });
+  try {
+    const logs = [];
+    setTimeout(() => { nav.onLine = true; }, 300);
+    const out = await LX.retry(async () => { if (!nav.onLine) { const e = new Error('Network error: offline'); e.retryable = true; throw e; } return 'ok'; },
+      { baseDelay: 2, networkPatienceMs: 50, log: (l, m) => logs.push(m) });
+    assert.equal(out, 'ok');
+    assert.ok(logs.some((m) => /offline/.test(m)) && logs.some((m) => /network is back/.test(m)));
+  } finally {
+    if (saved) Object.defineProperty(globalThis, 'navigator', saved); else delete globalThis.navigator;
+  }
+});
+
+test('an ended Splunk session stops with a clear message and is not retried', async () => {
+  let calls = 0;
+  const a = new LX.SplunkWebApi({ base: origin + '/en-US', app: 'search', fetch: async () => { calls++; return new Response('{"messages":[{"text":"call not properly authenticated"}]}', { status: 401 }); } });
+  await assert.rejects(LX.runExport({ api: a, sinkFactory: LX.memorySinkFactory(), log: quiet, retryDelayMs: 1, config: { search: 'x', earliest: '-1h', latest: 'now' } }),
+    (e) => e.sessionEnded === true && /Sign in to Splunk again/.test(e.message));
+  assert.equal(calls, 1);
+});
+
+test('wide rows reduce the number of result pages in flight; progress carries an ETA field', async () => {
+  const wide = 'w'.repeat(2000);
+  const a = fakePagedApi(600, 100, (i) => [String(i), wide]);
+  const logs = [];
+  const seen = [];
+  const m = await LX.runExport({
+    api: a, sinkFactory: LX.memorySinkFactory(), log: (l, msg) => logs.push(msg), onProgress: (p) => seen.push(p),
+    config: { search: 'x', earliest: '1', latest: '2', sliceSec: 0, gzip: false, pageSize: 100, pageParallel: 4, pageMemoryMB: 2, prefix: 'wide' }
+  });
+  assert.equal(m.rows, 600);
+  assert.equal(a.st.maxInFlight, 1);
+  assert.ok(logs.some((x) => /result pages in flight are limited to 1/.test(x)));
+  assert.ok(seen.length > 0 && seen.every((p) => 'etaSec' in p));
+  assert.equal(LX.formatDuration(42), '42s');
+  assert.equal(LX.formatDuration(600), '10 min');
+  assert.equal(LX.formatDuration(2 * 3600 + 5 * 60), '2h 05m');
+});

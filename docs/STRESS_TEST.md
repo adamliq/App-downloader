@@ -161,3 +161,19 @@ Made for long exports in Microsoft Edge. Tested in headless Chromium, the engine
 115M-row run with these changes: 18.0 min, 106,600 rows/s, every row verified; worker memory flat (table above).
 
 Not verified: that Edge's sleeping tabs feature leaves the tab alone. The lock and the worker are what Chromium documents as keeping a tab active, but only a run in Edge with the tab in the background for an hour or more will show it. The on-page hint tells users how to exempt the site. Also unverified: whether a real Splunk Web page allows the worker to start (if not, the app runs on the page as before and says so in the log).
+
+### Second Edge pass (app 1.3.0)
+
+Measured first: with gzip switched off the 9.6M-row browser run is only about 10% faster (107k vs 96k rows/s), so the browser side is not limited by compression and moving it to its own thread was not worth the added risk. The work went into surviving a long unattended run instead.
+
+| Change | How it was checked |
+|---|---|
+| A lost connection is waited out (up to 10 minutes of failed requests; unlimited while the browser reports it is offline) instead of failing after about 15 seconds. | Browser test cuts the network for 6 s mid-export: the export finishes by itself, exact. Unit test for the time window and the offline wait. |
+| HTTP 401 stops the export with "sign in again, then Resume" and is not retried. | Unit test. |
+| Tab title shows the percentage, then Done / Paused / Stopped. Status line shows the time left. | Browser test checks the title during and after a run. |
+| Optional desktop notification when the export ends while the tab is hidden. | Not checked automatically (headless Chromium denies notifications). |
+| A warning in the log if the export was suspended for more than a minute (tab put to sleep, computer slept). | Not checked automatically. |
+| Fewer result pages in flight when rows are large (400 MB budget). | Unit test with 2 KB rows. |
+| The browser is asked to keep the checkpoint and remembered folder under storage pressure. | Not checked automatically. |
+
+AppInspect 4.4.0: 0 errors, 0 failures, 0 warnings (it had 2 warnings before: `app.conf` lacked an `[id]` stanza).

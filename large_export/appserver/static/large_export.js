@@ -34,7 +34,7 @@
 })(typeof self !== 'undefined' ? self : this, function () {
   'use strict';
 
-  var VERSION = '1.2.0';
+  var VERSION = '1.3.0';
   var CHECKPOINT_VERSION = 2;
   var CHECKPOINT_KEY = 'large_export:checkpoint:v2';
   var INTERNAL_KEEP = { _time: true, _raw: true };
@@ -131,6 +131,14 @@
     return NON_ASCII.test(str) ? encoder.encode(str).length : str.length;
   }
 
+  function formatDuration(sec) {
+    sec = Math.max(0, Math.round(sec));
+    if (sec < 60) return sec + 's';
+    var m = Math.round(sec / 60);
+    if (m < 60) return m + ' min';
+    return Math.floor(m / 60) + 'h ' + (m % 60 < 10 ? '0' : '') + (m % 60) + 'm';
+  }
+
   function sleep(ms, signal) {
     return new Promise(function (resolve, reject) {
       if (signal && signal.aborted) return reject(abortError());
@@ -165,16 +173,49 @@
     return Promise.race([promise, timeout]).then(function (v) { clearTimeout(t); return v; }, function (e) { clearTimeout(t); throw e; });
   }
 
+  var NETWORK_PATIENCE_MS = 10 * 60 * 1000;
+
+  function isOffline() {
+    return typeof navigator !== 'undefined' && navigator.onLine === false;
+  }
+
+  /**
+   * Retry with exponential backoff.
+   * - HTTP 5xx / 429: up to `tries` attempts.
+   * - Network errors (no HTTP status: Wi-Fi drop, VPN reconnect, the computer
+   *   slept): keep trying for `networkPatienceMs`, and while the browser says
+   *   it is offline wait for it to come back without using up that time.
+   */
   async function retry(fn, opts) {
     opts = opts || {};
     var tries = opts.tries || 5;
-    var delay = opts.baseDelay === undefined ? 1000 : opts.baseDelay;
-    for (var attempt = 1; ; attempt++) {
+    var base = opts.baseDelay === undefined ? 1000 : opts.baseDelay;
+    var patience = opts.networkPatienceMs === undefined ? NETWORK_PATIENCE_MS : opts.networkPatienceMs;
+    var delay = base;
+    var statusFailures = 0;
+    var networkSince = 0;
+    for (;;) {
       try {
         return await fn();
       } catch (e) {
-        if (isAbort(e) || e.retryable === false || attempt >= tries) throw e;
-        if (opts.log) opts.log('warn', 'Request failed (' + e.message + '), retrying in ' + Math.round(delay / 1000) + 's (attempt ' + (attempt + 1) + '/' + tries + ')');
+        if (isAbort(e) || e.retryable === false) throw e;
+        if (e.status) {
+          if (++statusFailures >= tries) throw e;
+          if (opts.log) opts.log('warn', 'Request failed (' + e.message + '), retrying in ' + Math.round(delay / 1000) + 's (attempt ' + (statusFailures + 1) + '/' + tries + ')');
+        } else {
+          if (isOffline()) {
+            if (opts.log) opts.log('warn', 'The network is offline. Waiting for it to come back; the export continues by itself.');
+            while (isOffline()) await sleep(Math.max(base, 2000), opts.signal);
+            if (opts.log) opts.log('info', 'The network is back.');
+            networkSince = 0;
+            delay = base;
+            continue;
+          }
+          var now = Date.now();
+          if (!networkSince) networkSince = now;
+          if (now - networkSince >= patience) throw e;
+          if (opts.log) opts.log('warn', 'Request failed (' + e.message + '), retrying in ' + Math.round(delay / 1000) + 's (giving up after ' + Math.round(patience / 60000) + ' min without a connection)');
+        }
         await sleep(delay, opts.signal);
         delay = Math.min(delay * 2, 30000);
       }
@@ -421,6 +462,7 @@
     var keys = isCsv ? null : cols.map(function (c) { return JSON.stringify(c) + ':'; });
     var encoder = this.encoder;
     var cells = new Array(n);
+    var pageBytes = 0;
 
     for (var r = 0; r < rows.length; r++) {
       var row = rows[r];
@@ -447,11 +489,13 @@
       c = this.current;
       if (!c.first) c.first = posAt(r);
       this._push(line, bytes.length);
+      pageBytes += bytes.length;
       c.rows++;
       this.uncommittedRows++;
       if (c.bufBytes >= 4 * 1024 * 1024) await this._flush();
     }
     await this._flush();
+    this.lastPageBytes = pageBytes;
   };
 
   // ------------------------------------------------------------------
@@ -476,6 +520,7 @@
     this.fetch = opts.fetch || fetch.bind(typeof window !== 'undefined' ? window : globalThis);
     this.pollMs = opts.pollMs || 1000;
     this.retryDelayMs = opts.retryDelayMs;
+    this.networkPatienceMs = opts.networkPatienceMs;
   }
 
   SplunkWebApi.prototype._url = function (path, params) {
@@ -510,6 +555,10 @@
       var err = new Error('HTTP ' + resp.status + ' ' + method + ' ' + path + ': ' + msg);
       err.status = resp.status;
       err.retryable = resp.status >= 500 || resp.status === 429;
+      if (resp.status === 401) {
+        err.message = 'Your Splunk session has ended (HTTP 401). Sign in to Splunk again in another tab, then click Resume here. Everything up to the last completed file is saved.';
+        err.sessionEnded = true;
+      }
       throw err;
     }
     return data;
@@ -553,10 +602,10 @@
     return c;
   };
 
-  SplunkWebApi.prototype.waitForJob = async function (sid, onTick, signal) {
+  SplunkWebApi.prototype.waitForJob = async function (sid, onTick, signal, log) {
     var delay = this.pollMs;
     for (;;) {
-      var c = await retry(this.getJob.bind(this, sid, signal), { signal: signal, baseDelay: this.retryDelayMs });
+      var c = await retry(this.getJob.bind(this, sid, signal), { signal: signal, log: log, baseDelay: this.retryDelayMs, networkPatienceMs: this.networkPatienceMs });
       if (c.isFailed || c.dispatchState === 'FAILED') {
         var msgs = (c.messages && (c.messages.fatal || c.messages.error)) || [];
         throw new Error('Search job ' + sid + ' failed: ' + (Array.isArray(msgs) ? msgs.join('; ') : String(msgs)));
@@ -605,6 +654,8 @@
   // Export engine
   // ------------------------------------------------------------------
 
+  var PAGE_MEMORY_FACTOR = 6;
+
   var DEFAULTS = {
     app: 'search',
     sliceSec: 3600,
@@ -612,6 +663,7 @@
     parallel: 2,
     pageSize: 50000,
     pageParallel: 3,
+    pageMemoryMB: 400,
     maxCount: 5000000,
     format: 'csv',
     gzip: true,
@@ -653,7 +705,7 @@
     var progress = ctx.onProgress || function () {};
     var checkpoints = ctx.checkpoints || memoryCheckpoints();
     var signal = ctx.signal;
-    var rOpts = { signal: signal, log: log, baseDelay: ctx.retryDelayMs };
+    var rOpts = { signal: signal, log: log, baseDelay: ctx.retryDelayMs, networkPatienceMs: ctx.networkPatienceMs };
     var state;
 
     function checkAbort() { if (signal && signal.aborted) throw abortError(); }
@@ -696,6 +748,7 @@
     var startTime = Date.now();
     var rowsThisRun = 0;
     var checkpointBroken = false;
+    var startFraction = null;
 
     function warn(msg) {
       state.warningCount++;
@@ -774,6 +827,9 @@
         parts: state.parts.length + (pm.current ? 1 : 0),
         rowsPerSec: elapsed > 0 ? rowsThisRun / elapsed : 0
       };
+      if (startFraction === null) startFraction = p.fraction;
+      var gained = p.fraction - startFraction;
+      p.etaSec = gained > 0.002 && elapsed > 5 ? elapsed * (1 - p.fraction) / gained : null;
       if (extra) Object.keys(extra).forEach(function (k) { p[k] = extra[k]; });
       progress(p);
     }
@@ -785,7 +841,7 @@
       try {
         var job = await api.waitForJob(sid, function (c) {
           if (slice === win[0]) emitProgress({ phase: 'searching', jobProgress: c.doneProgress });
-        }, signal);
+        }, signal, log);
         return { sid: sid, job: job, owned: true, reused: false };
       } catch (e) {
         api.deleteJob(sid).catch(function () {});
@@ -795,7 +851,7 @@
 
     async function acquire(slice, reuseSid) {
       if (slice.existingSid) {
-        var j0 = await api.waitForJob(slice.existingSid, null, signal);
+        var j0 = await api.waitForJob(slice.existingSid, null, signal, log);
         return { sid: slice.existingSid, job: j0, owned: false, reused: true };
       }
       if (reuseSid) {
@@ -824,6 +880,7 @@
     }
 
     var pages = new Map(); // offset -> promise of a results page of the current job
+    var narrowed = false;
     function requestPage(sid, offset) {
       var p = retry(function () { return api.fetchPage(sid, offset, cfg2.pageSize, cfg2.fieldList, signal); }, rOpts);
       p.catch(function () {});
@@ -877,11 +934,12 @@
         // consumed in order. The step between requests is the size of the
         // pages actually received, since the server may cap `count`.
         var pageLen = 0;
+        var aheadMax = cfg2.pageParallel;
         pages.clear();
         while (offset < total) {
           checkAbort();
           if (!pages.has(offset)) { pages.clear(); pages.set(offset, requestPage(res.sid, offset)); }
-          for (var a = 1; pageLen && a < cfg2.pageParallel; a++) {
+          for (var a = 1; pageLen && a < aheadMax; a++) {
             var ahead = offset + a * pageLen;
             if (ahead >= total) break;
             if (!pages.has(ahead)) pages.set(ahead, requestPage(res.sid, ahead));
@@ -915,6 +973,14 @@
           inAddPage = true;
           await pm.addPage(page.fields, page.rows, function (r) { return { offset: base + r, sid: sid }; });
           inAddPage = false;
+          // A page waiting in memory costs several times its output size (JSON
+          // text plus parsed values), so wide rows get fewer requests in flight.
+          var fit = Math.max(1, Math.floor(cfg2.pageMemoryMB * 1048576 / (PAGE_MEMORY_FACTOR * Math.max(1, pm.lastPageBytes))));
+          if (fit < aheadMax) {
+            aheadMax = fit;
+            if (!narrowed) log('info', 'Rows are large (' + formatBytes(pm.lastPageBytes / page.rows.length) + ' each), so result pages in flight are limited to ' + fit + ' to keep memory down.');
+            narrowed = true;
+          }
           offset += page.rows.length;
           rowsThisRun += page.rows.length;
           cursor = { offset: offset, sid: res.sid };
@@ -1013,6 +1079,16 @@
         function (e) { post({ type: 'failed', message: (e && e.message) || String(e), aborted: isAbort(e) }); }
       );
     };
+    // A gap between timer ticks means the tab was frozen or the computer slept.
+    var lastTick = Date.now();
+    setInterval(function () {
+      var now = Date.now();
+      var gap = now - lastTick;
+      lastTick = now;
+      if (controller && gap > 60000) {
+        post({ type: 'log', level: 'warn', msg: 'The export was suspended for ' + formatDuration(gap / 1000) + ' (the browser put this tab to sleep, or the computer slept). It carries on from where it was. If this keeps happening in Edge, add this Splunk site under Settings > System and performance > "Never put these sites to sleep".' });
+      }
+    }, 5000);
     post({ type: 'ready' });
   }
 
@@ -1232,6 +1308,7 @@
     '    </div>',
     '    <label class="lx-block">Fields (optional, comma-separated: fixes the column order and drops everything else)<input name="fieldList" placeholder="_time, host, source, _raw"></label>',
     '    <label class="lx-check"><input type="checkbox" name="gzip" checked> gzip-compress each file (.gz)</label>',
+    '    <label class="lx-check"><input type="checkbox" name="notify" checked> Show a desktop notification when the export finishes or stops while this tab is in the background</label>',
     '    <label class="lx-check"><input type="checkbox" name="dropInternal" checked> Drop internal fields (_bkt, _cd, _si, ...) except _time and _raw</label>',
     '  </fieldset>',
     '  <div class="lx-actions">',
@@ -1273,7 +1350,33 @@
     var hasFolderApi = typeof win.showDirectoryPicker === 'function' && win.isSecureContext !== false;
     var hasGzip = typeof win.CompressionStream === 'function';
     var controller = null;
+    var pageTitle = doc.title || 'Large Export';
+    var lastPct = null;
     var folders = folderMemory(win);
+
+    /** Tell the user how it ended: in the tab title always, as a desktop notification if the tab is hidden. */
+    function announce(title, body) {
+      lastPct = null;
+      doc.title = title + ' - ' + pageTitle;
+      try {
+        if (field('notify').checked && doc.visibilityState !== 'visible' && win.Notification && win.Notification.permission === 'granted') {
+          var n = new win.Notification('Large Export: ' + title, { body: body, tag: 'large-export' });
+          n.onclick = function () { win.focus(); n.close(); };
+        }
+      } catch (ignore) { /* notifications are optional */ }
+    }
+
+    function prepareBrowser() {
+      try {
+        win.localStorage.setItem('large_export:notify', field('notify').checked ? '1' : '0');
+        if (field('notify').checked && win.Notification && win.Notification.permission === 'default') {
+          Promise.resolve(win.Notification.requestPermission()).catch(function () {});
+        }
+        // Ask the browser not to evict the checkpoint and the remembered folder under storage pressure.
+        var st = win.navigator && win.navigator.storage;
+        if (st && st.persist) st.persist().catch(function () {});
+      } catch (ignore) { /* optional */ }
+    }
     // Tests that inject their own API or sink run on the page.
     var canUseWorker = opts.worker !== false && !opts.apiFactory && !opts.downloadSinkFactory && typeof win.Worker === 'function';
 
@@ -1283,6 +1386,8 @@
     $('.lx-caps').textContent = caps.join(' ');
     if (!hasFolderApi) { btnFolder.disabled = true; field('maxBytes').value = '250MB'; }
     if (!hasGzip) { field('gzip').checked = false; field('gzip').disabled = true; }
+
+    try { if (win.localStorage.getItem('large_export:notify') === '0') field('notify').checked = false; } catch (ignore) { /* default on */ }
 
     rootEl.querySelectorAll('input[name="lx-mode"]').forEach(function (r) {
       r.addEventListener('change', function () {
@@ -1311,7 +1416,9 @@
         formatBytes(p.bytes) + ' uncompressed',
         p.parts + ' file(s)',
         Math.round(p.rowsPerSec).toLocaleString() + ' rows/s'
-      ].join('  |  ');
+      ].concat(p.etaSec ? ['about ' + formatDuration(p.etaSec) + ' left'] : []).join('  |  ');
+      var pct = Math.floor(Math.min(1, frac) * 100) + '%';
+      if (pct !== lastPct) { lastPct = pct; doc.title = pct + ' - ' + pageTitle; }
     }
 
     function readConfig() {
@@ -1414,6 +1521,7 @@
       var cfg = null;
       var awake = null;
       try {
+        prepareBrowser();
         // First, so that a second tab can never touch a running export's checkpoint or jobs.
         awake = await keepAwake(win, doc);
         if (awake.busy) throw new Error('Another tab or window is already running an export on this Splunk site. Wait for it to finish, or pause it first.');
@@ -1471,10 +1579,16 @@
         }
         folders.clear();
         if (manifest.warnings.length) log('warn', manifest.warnings.length + ' warning(s); see the manifest file.');
+        announce('Done', manifest.rows.toLocaleString() + ' rows in ' + manifest.parts.length + ' file(s)' + (manifest.warnings.length ? ', ' + manifest.warnings.length + ' warning(s)' : '') + '.');
       } catch (e) {
         if (isAbort(e) && !controller) log('warn', 'Cancelled.');
-        else if (isAbort(e)) log('warn', 'Paused. Everything up to the last completed file is saved; use Resume to continue.');
-        else { log('error', e.message || String(e)); if (checkpoints.load()) log('info', 'Progress saved; you can resume.'); }
+        else if (isAbort(e)) { log('warn', 'Paused. Everything up to the last completed file is saved; use Resume to continue.'); announce('Paused', 'Use Resume to continue.'); }
+        else {
+          log('error', e.message || String(e));
+          var saved = !!checkpoints.load();
+          if (saved) log('info', 'Progress saved; you can resume.');
+          if (controller) announce('Stopped', (e.message || String(e)).slice(0, 200) + (saved ? ' Progress is saved; use Resume.' : ''));
+        }
       } finally {
         if (awake && awake.release) awake.release();
         win.onbeforeunload = null;
@@ -1511,6 +1625,8 @@
     parseDuration: parseDuration,
     parseSize: parseSize,
     formatBytes: formatBytes,
+    formatDuration: formatDuration,
+    retry: retry,
     normalizeSearch: normalizeSearch,
     looksTransforming: looksTransforming,
     planSlices: planSlices,

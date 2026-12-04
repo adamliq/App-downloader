@@ -140,6 +140,26 @@ try {
   assert.equal(resumed.lines, 2160);
   assert.ok(resumed.names.every((n) => n.startsWith('rs_')), resumed.names.join(','));
   console.log('pause + reload + resume into remembered folder OK');
+
+  // ---- 5. Network drops mid-export (Wi-Fi/VPN/sleep): carries on by itself; tab title shows the outcome ----
+  await page.evaluate(() => localStorage.setItem('test:picker', 'offline-test'));
+  await page.fill('textarea[name=search]', 'index=main');
+  await page.fill('input[name=maxRows]', '0');
+  await page.fill('input[name=prefix]', 'off');
+  await page.fill('input[name=earliest]', '-6h');
+  await page.fill('input[name=slice]', '1h');
+  await page.click('.lx-start-folder');
+  await page.waitForFunction(() => /slice 2 /.test(document.querySelector('.lx-log').textContent), null, { timeout: 60000 });
+  assert.match(await page.title(), /^\d+% - /);
+  await ctx.setOffline(true);
+  await page.waitForTimeout(6000);
+  await ctx.setOffline(false);
+  await page.waitForFunction(() => /Done:|Progress saved|Paused/.test(document.querySelector('.lx-log').textContent), null, { timeout: 120000 });
+  const log5 = await page.textContent('.lx-log');
+  assert.match(log5, /Done: 2,160 rows/);
+  assert.match(log5, /network is offline|Request failed \(Network error/i);
+  assert.match(await page.title(), /^Done - /);
+  console.log('network drop survived OK:', /network is offline/.test(log5) ? 'waited while offline' : 'retried');
   console.log('E2E PASS');
 } finally {
   await browser.close();
