@@ -22,7 +22,7 @@ const origin = await new Promise((resolve) => proc.stdout.on('data', (d) => {
 const url = origin.replace('127.0.0.1', 'localhost') + '/en-US/app/large_export/large_export';
 const browser = await chromium.launch();
 try {
-  const ctx = await browser.newContext({ viewport: { width: 1180, height: 900 }, deviceScaleFactor: 2 });
+  const ctx = await browser.newContext({ viewport: { width: 1180, height: 900 }, deviceScaleFactor: 2, timezoneId: 'UTC' });
   const page = await ctx.newPage();
   await page.addInitScript(() => {
     window.showDirectoryPicker = async () => (await navigator.storage.getDirectory()).getDirectoryHandle('splunk_export', { create: true });
@@ -39,8 +39,9 @@ try {
   await shot('open_the_app');
 
   await page.fill('textarea[name=search]', 'index=web sourcetype=access_combined');
-  await page.fill('input[name=earliest]', '-6h');
-  await page.fill('input[name=latest]', 'now');
+  // Picked with the date and time pickers (the mock's "now" is 2023-11-14 22:13 UTC).
+  await page.fill('.lx-dt[data-for=earliest]', '2023-11-14T16:00');
+  await page.fill('.lx-dt[data-for=latest]', '2023-11-14T22:00');
   await page.fill('input[name=slice]', '15m');
   await page.fill('input[name=maxBytes]', '50MB');
   await page.fill('input[name=prefix]', 'web_access');

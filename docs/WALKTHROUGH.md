@@ -5,7 +5,7 @@ Screenshots of each step a user goes through. They were taken in headless Chromi
 | # | Step | Screenshot |
 |---|---|---|
 | 1 | Open **Large Export** from the app menu. | [01_open_the_app.png](screenshots/01_open_the_app.png) |
-| 2 | Enter the search, time range, slice size, split size and a file name prefix. | [02_fill_in_the_form.png](screenshots/02_fill_in_the_form.png) |
+| 2 | Enter the search, time range (type a relative time or use the date and time pickers), slice size, split size and a file name prefix. | [02_fill_in_the_form.png](screenshots/02_fill_in_the_form.png) |
 | 3 | Optional: **Estimate** shows the expected rows, size, files and search jobs. | [03_estimate.png](screenshots/03_estimate.png) |
 | 4 | **Choose folder & start**. The bar, the status line and the log show progress. | [04_export_running.png](screenshots/04_export_running.png) |
 | 5 | **Pause** at any time. A Resume banner appears. | [05_paused_with_resume_banner.png](screenshots/05_paused_with_resume_banner.png) |

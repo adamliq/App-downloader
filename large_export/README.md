@@ -24,6 +24,9 @@ Microsoft Edge and Chrome are the supported browsers for large exports:
 - Resume continues in the same folder without choosing it again.
 - Only one tab per Splunk site can run an export at a time.
 
+Earliest and Latest accept relative times (-7d@d, now) or a date and time
+chosen with the pickers; picked times are in the computer's time zone.
+
 Other features: Estimate (rows, size, files) before starting; automatic slice
 sizing from an event count; newest-first or oldest-first row order; CSV, JSON
 Lines or raw events; SHA-256 checksums in the manifest and "Verify a folder";

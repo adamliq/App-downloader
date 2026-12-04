@@ -198,6 +198,47 @@ try {
   assert.equal(await page.isVisible('input[name=sid]'), true);
   assert.equal(await page.isVisible('textarea[name=search]'), false);
   console.log('remembered settings + link prefill OK');
+
+  // ---- 9. Date and time pickers, in a browser set to Sydney time (UTC+11) ----
+  // The mock's "now" is 2023-11-14T22:13:20Z = 2023-11-15 09:13:20 in Sydney.
+  const ctx2 = await browser.newContext({ timezoneId: 'Australia/Sydney', locale: 'en-AU' });
+  const p2 = await ctx2.newPage();
+  p2.on('pageerror', (e) => { throw e; });
+  await p2.addInitScript(() => {
+    window.showDirectoryPicker = async () => (await navigator.storage.getDirectory()).getDirectoryHandle('picker-test', { create: true });
+  });
+  await p2.goto(page_url);
+  assert.match(await p2.textContent('.lx-time-hint'), /UTC\+11:00/);
+  assert.equal(await p2.inputValue('.lx-dt[data-for=earliest]'), '', 'no date shown for a relative time');
+  await p2.fill('.lx-dt[data-for=earliest]', '2023-11-15T06:00');
+  await p2.fill('.lx-dt[data-for=latest]', '2023-11-15T08:00');
+  assert.equal(await p2.inputValue('input[name=earliest]'), '2023-11-15T06:00:00+11:00');
+  assert.equal(await p2.inputValue('input[name=latest]'), '2023-11-15T08:00:00+11:00');
+  // Typing an absolute time moves the picker; typing a relative one clears it.
+  await p2.fill('input[name=latest]', '2023-11-15 08:30');
+  assert.equal(await p2.inputValue('.lx-dt[data-for=latest]'), '2023-11-15T08:30');
+  await p2.fill('input[name=latest]', 'now');
+  assert.equal(await p2.inputValue('.lx-dt[data-for=latest]'), '');
+  await p2.fill('.lx-dt[data-for=latest]', '2023-11-15T08:00');
+  await p2.fill('textarea[name=search]', 'index=main');
+  await p2.fill('input[name=slice]', '30m');
+  await p2.fill('input[name=prefix]', 'pick');
+  await p2.click('.lx-start-folder');
+  await p2.waitForFunction(() => /Done:|ERROR|error/.test(document.querySelector('.lx-log').textContent), null, { timeout: 60000 });
+  const log9 = await p2.textContent('.lx-log');
+  assert.match(log9, /Time range 2023-11-14T19:00:00\.000Z -> 2023-11-14T21:00:00\.000Z split into 4 slice/);
+  assert.match(log9, /Done: 720 rows/);
+  const man9 = await p2.evaluate(async () => {
+    const dir = await (await navigator.storage.getDirectory()).getDirectoryHandle('picker-test');
+    return JSON.parse(await (await (await dir.getFileHandle('pick_manifest.json')).getFile()).text());
+  });
+  assert.deepEqual([man9.earliest, man9.latest, man9.rows], ['1699988400.000', '1699995600.000', 720]);
+  // The picked range is remembered and shown again in the pickers.
+  await p2.reload();
+  assert.equal(await p2.inputValue('input[name=earliest]'), '2023-11-15T06:00:00+11:00');
+  assert.equal(await p2.inputValue('.lx-dt[data-for=earliest]'), '2023-11-15T06:00');
+  await ctx2.close();
+  console.log('date and time pickers OK');
   console.log('E2E PASS');
 } finally {
   await browser.close();

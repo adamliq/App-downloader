@@ -34,7 +34,7 @@
 })(typeof self !== 'undefined' ? self : this, function () {
   'use strict';
 
-  var VERSION = '1.4.0';
+  var VERSION = '1.5.0';
   var CHECKPOINT_VERSION = 2;
   var CHECKPOINT_KEY = 'large_export:checkpoint:v2';
   var INTERNAL_KEEP = { _time: true, _raw: true };
@@ -82,6 +82,49 @@
     var s = String(n);
     while (s.length < w) s = '0' + s;
     return s;
+  }
+
+  var ABS_TIME_RE = /^(\d{4})-(\d\d)-(\d\d)(?:[T ](\d\d):(\d\d)(?::(\d\d)(\.\d+)?)?)?\s*(Z|[+-]\d\d:?\d\d)?$/i;
+
+  function pad2(n) { return (n < 10 ? '0' : '') + n; }
+
+  /** A Date as local time with its UTC offset, e.g. 2026-12-04T09:30:00+11:00. */
+  function localIso(d) {
+    var off = -d.getTimezoneOffset();
+    var a = Math.abs(off);
+    return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()) + 'T' + pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds()) +
+      (off < 0 ? '-' : '+') + pad2(Math.floor(a / 60)) + ':' + pad2(a % 60);
+  }
+
+  /** The Date of an absolute time such as 2026-12-04, 2026-12-04 09:30 or 2026-12-04T09:30:00+11:00; null for anything else. Without an offset it is local time. */
+  function parseAbsoluteTime(str) {
+    var m = ABS_TIME_RE.exec(String(str || '').trim());
+    if (!m) return null;
+    var y = +m[1], mo = +m[2], da = +m[3], h = +(m[4] || 0), mi = +(m[5] || 0), se = +(m[6] || 0), ms = m[7] ? Math.round(parseFloat(m[7]) * 1000) : 0;
+    if (mo < 1 || mo > 12 || da < 1 || da > 31 || h > 23 || mi > 59 || se > 59) return null;
+    var d;
+    if (m[8]) {
+      var offMin = 0;
+      if (!/^z$/i.test(m[8])) {
+        var o = m[8].replace(':', '');
+        offMin = (o.charAt(0) === '-' ? -1 : 1) * (parseInt(o.slice(1, 3), 10) * 60 + parseInt(o.slice(3, 5), 10));
+      }
+      d = new Date(Date.UTC(y, mo - 1, da, h, mi, se, ms) - offMin * 60000);
+    } else {
+      d = new Date(y, mo - 1, da, h, mi, se, ms);
+      if (d.getMonth() !== mo - 1 || d.getDate() !== da) return null; // e.g. 31 February
+    }
+    return isNaN(d.getTime()) ? null : d;
+  }
+
+  /**
+   * What to send to Splunk for an Earliest/Latest box: an absolute date and
+   * time becomes epoch seconds (no dependence on the Splunk user's time zone
+   * setting); relative times (-7d@d, now, @d) and epochs pass through.
+   */
+  function toSplunkTime(str) {
+    var d = parseAbsoluteTime(str);
+    return d ? (d.getTime() / 1000).toFixed(3) : String(str === undefined || str === null ? '' : str).trim();
   }
 
   function normalizeSearch(spl) {
@@ -1758,8 +1801,8 @@
     '    <div class="lx-mode-search">',
     '      <label class="lx-block">Search (SPL)<textarea name="search" rows="4" spellcheck="false" placeholder="index=main sourcetype=access_combined | fields _time host status uri"></textarea></label>',
     '      <div class="lx-grid">',
-    '        <label>Earliest<input name="earliest" value="-24h@h"></label>',
-    '        <label>Latest<input name="latest" value="now"></label>',
+    '        <label title="A relative time such as -7d@d, or pick a date and time.">Earliest<input name="earliest" value="-24h@h"><input type="datetime-local" class="lx-dt" data-for="earliest" aria-label="Pick the earliest date and time"></label>',
+    '        <label title="A relative time such as now or @d, or pick a date and time.">Latest<input name="latest" value="now"><input type="datetime-local" class="lx-dt" data-for="latest" aria-label="Pick the latest date and time"></label>',
     '        <label title="Each slice runs as a separate search job. 0 = no slicing (needed for global stats/sort/dedup).">Slice size (0 = none)<input name="slice" value="1h"></label>',
     '        <label>Parallel jobs<input name="parallel" type="number" min="1" max="8" value="2"></label>',
     '        <label>App context<input name="app" value="search"></label>',
@@ -1767,6 +1810,7 @@
     '        <label title="Leave on Default unless you know the search needs another mode. Fast skips field discovery.">Search mode<select name="searchMode"><option value="">Default</option><option value="fast">Fast</option><option value="smart">Smart</option><option value="verbose">Verbose</option></select></label>',
     '        <label title="Used when slices are sized automatically.">Target rows per slice<input name="targetRows" type="number" min="1000" value="200000"></label>',
     '      </div>',
+    '      <div class="lx-hint lx-time-hint"></div>',
     '      <label class="lx-check"><input type="checkbox" name="autoSlice"> Size slices automatically: count the events first (one extra search over the whole range), then cut slices of about the target size. Also warns about periods too dense to export.</label>',
     '      <label class="lx-check"><input type="checkbox" name="countCheck"> Count check: also run "| stats count" for every slice and warn if it differs from the rows exported (doubles the number of searches)</label>',
     '      <label class="lx-check"><input type="checkbox" name="auditTag" checked> Tag the searches with a comment (```large_export:id```) so admins can find exports in the audit log</label>',
@@ -1924,8 +1968,8 @@
         if (!cfg.sid) throw new Error('Enter a search job ID');
       } else {
         cfg.search = field('search').value;
-        cfg.earliest = field('earliest').value.trim();
-        cfg.latest = field('latest').value.trim();
+        cfg.earliest = toSplunkTime(field('earliest').value);
+        cfg.latest = toSplunkTime(field('latest').value);
         cfg.sliceSec = parseDuration(field('slice').value);
         cfg.parallel = parseInt(field('parallel').value, 10) || 1;
         cfg.maxCount = parseInt(field('maxCount').value, 10) || 0;
@@ -2210,7 +2254,26 @@
     }
     win.setInterval(touchPausedJob, opts.touchIntervalMs || 10 * 60 * 1000);
 
+    // ---- date and time pickers for Earliest / Latest -----------------
+    // The text box stays the source of truth: it takes relative times, and a
+    // picked date is written into it as local time with its UTC offset.
+    function syncPicker(picker) {
+      var d = parseAbsoluteTime(field(picker.getAttribute('data-for')).value);
+      picker.value = d ? localIso(d).slice(0, 16) : '';
+    }
+    var pickers = rootEl.querySelectorAll('.lx-dt');
+    pickers.forEach(function (picker) {
+      var text = field(picker.getAttribute('data-for'));
+      picker.addEventListener('change', function () {
+        var d = parseAbsoluteTime(picker.value);
+        if (d) text.value = localIso(d);
+      });
+      text.addEventListener('input', function () { syncPicker(picker); });
+    });
+    $('.lx-time-hint').textContent = 'Earliest / Latest: type a relative time (-7d@d, @d, now) or pick a date and time. Picked times are in this computer\'s time zone (UTC' + localIso(new Date()).slice(19) + ').';
+
     restoreSettings();
+    pickers.forEach(syncPicker);
     setRunning(false);
     btnEstimate.addEventListener('click', estimate);
     btnVerify.addEventListener('click', verify);
@@ -2242,6 +2305,9 @@
     parseSize: parseSize,
     formatBytes: formatBytes,
     formatDuration: formatDuration,
+    localIso: localIso,
+    parseAbsoluteTime: parseAbsoluteTime,
+    toSplunkTime: toSplunkTime,
     retry: retry,
     normalizeSearch: normalizeSearch,
     looksTransforming: looksTransforming,

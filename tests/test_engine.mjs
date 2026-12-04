@@ -522,3 +522,23 @@ test('touching a job reaches Splunk', async () => {
   assert.deepEqual((await mock()).touches, [[sid, 'touch']]);
   await a.deleteJob(sid);
 });
+
+test('picked dates become epoch seconds; relative times and epochs pass through', () => {
+  // Runs in whatever TZ the process has; the suite is also run under several TZ values.
+  const local = new Date(2026, 11, 4, 9, 30, 0);
+  assert.equal(LX.toSplunkTime('2026-12-04T09:30'), (local.getTime() / 1000).toFixed(3));
+  assert.equal(LX.toSplunkTime('2026-12-04 09:30:00'), (local.getTime() / 1000).toFixed(3));
+  assert.equal(LX.toSplunkTime(' 2026-12-04 '), (new Date(2026, 11, 4).getTime() / 1000).toFixed(3));
+  assert.equal(LX.toSplunkTime('2026-12-04T09:30:00+11:00'), '1796337000.000');
+  assert.equal(LX.toSplunkTime('2026-12-03T22:30:00Z'), '1796337000.000');
+  assert.equal(LX.toSplunkTime('2026-12-03T17:30:00.250-0500'), '1796337000.250');
+  for (const rel of ['-24h@h', 'now', '@d', '-7d@d+2h', '1700000000', '1700000000.5', '', '12/04/2026:09:30:00', '2026-02-31', '2026-13-01T00:00']) {
+    assert.equal(LX.toSplunkTime(rel), rel);
+  }
+  // localIso round-trips, including across daylight-saving changes of the local zone.
+  for (const d of [local, new Date(2026, 2, 8, 2, 30), new Date(2026, 3, 5, 2, 30), new Date(2026, 9, 4, 2, 30), new Date(2026, 10, 1, 1, 30), new Date(2024, 1, 29, 23, 59, 59)]) {
+    const iso = LX.localIso(d);
+    assert.match(iso, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d\d:\d\d$/);
+    assert.equal(LX.parseAbsoluteTime(iso).getTime(), d.getTime(), iso);
+  }
+});

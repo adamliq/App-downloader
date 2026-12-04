@@ -19,7 +19,7 @@ See [docs/RESEARCH.md](docs/RESEARCH.md) for the problem analysis and the other 
 
 ### Install
 ```bash
-./tools/package_app.sh          # -> dist/large_export-1.4.0.spl (a built copy is committed in dist/)
+./tools/package_app.sh          # -> dist/large_export-1.5.0.spl (a built copy is committed in dist/)
 ```
 - **Splunk Cloud**: Apps → Manage Apps → *Upload App* (private app). It goes through automated vetting. The app has no Python, no REST handlers, no inputs and no outbound connections, only a Simple XML dashboard with a JS/CSS file.
 - **Splunk Enterprise**: Apps → Install app from file, or untar into `$SPLUNK_HOME/etc/apps/`.
@@ -40,6 +40,8 @@ Or switch to **Results of an existing job (SID)** to page out a job you already 
 Output: `prefix_part00001.csv.gz`, `prefix_part00002.csv.gz`, … plus `prefix_manifest.json` (row count, size and SHA-256 of every file, and any warnings) and `prefix_log_<time>.txt` (the log of each run).
 
 **Verify a folder** re-reads a finished export and checks every file against the manifest: present, right size, right SHA-256, no leftovers.
+
+**Time range.** Earliest and Latest take Splunk relative times (`-7d@d`, `@d`, `now`), or pick a date and time with the pickers under each box. Picked times are in the computer's time zone (shown under the form) and are sent to Splunk as exact epoch times, so the user's Splunk time-zone preference does not shift them.
 
 **Links.** The form can be prefilled from a URL, for example from a dashboard or a bookmark: `.../app/large_export/large_export?search=index%3Dweb&earliest=-7d%40d&latest=%40d` (also `slice`, `format`, `order`, `fields`, `prefix`, `app`), or `?sid=<job id>` to export an existing job. The last settings used are remembered in the browser.
 
@@ -107,7 +109,7 @@ The package passes Splunk AppInspect 4.4.0 with no errors, failures or warnings,
 
 ```bash
 pip install splunk-appinspect
-splunk-appinspect inspect dist/large_export-1.4.0.spl --mode precert --included-tags cloud --included-tags private_app
+splunk-appinspect inspect dist/large_export-1.5.0.spl --mode precert --included-tags cloud --included-tags private_app
 ```
 
 This is the same static check Splunk Cloud runs when you upload a private app. It is not a substitute for installing it on your stack.

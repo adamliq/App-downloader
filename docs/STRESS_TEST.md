@@ -204,6 +204,14 @@ Cost of checksums in the 9.6M-row browser run: none measurable with gzip (93k ro
 
 AppInspect 4.4.0 on 1.4.0: 0 errors, 0 failures, 0 warnings.
 
+## App 1.5.0: date and time pickers
+
+Earliest and Latest each have a date and time picker. A picked time is written into the text box as
+local time with its UTC offset and sent to Splunk as epoch seconds. Tested: unit test of the conversion
+under five time zones (including +12:45 and daylight saving zones); browser test in a Sydney-time browser
+that picks a two-hour range, exports it and checks the rows, the slice boundaries and the manifest;
+the full unit, CLI, browser and 14-scenario stress suites; AppInspect. Not tested on real Splunk or real Edge.
+
 ### Not implemented, on purpose
 
 - **Requesting CSV from Splunk and streaming it to disk.** Splitting files, dropping internal fields and keeping headers stable all depend on the exact CSV Splunk returns (multivalue columns, quoting), which the mock would only imitate. The browser is also not the limit in these tests. This needs a real stack first.
