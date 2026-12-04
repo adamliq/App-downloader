@@ -19,3 +19,11 @@ Screenshots of each step a user goes through. They were taken in headless Chromi
 What ends up in the folder: [folder_contents.txt](screenshots/folder_contents.txt). The part files, the manifest, and one log file per run (two here, because the export was paused and resumed).
 
 Not shown, because they need a real Splunk or a real desktop: the Splunk page frame, the browser's folder picker and permission prompts, the desktop notification, and the **Large Export audit** dashboard.
+
+## Time range
+
+| | Screenshot |
+|---|---|
+| Times picked with the date and time pickers, in the computer's time zone, with the UTC equivalents. | [12_time_picked_in_computer_zone.png](screenshots/12_time_picked_in_computer_zone.png) |
+| Relative times typed in the boxes. Splunk works these out when the export starts. | [13_time_relative.png](screenshots/13_time_relative.png) |
+| Times picked in another time zone. | [14_time_picked_in_another_zone.png](screenshots/14_time_picked_in_another_zone.png) |

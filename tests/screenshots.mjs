@@ -101,6 +101,25 @@ try {
 
   await page.goto(url + '?sid=1733300000.12345');
   await shot('export_an_existing_job');
+
+  // Time range close-ups: picked times, relative times, and another time zone.
+  await page.goto(url);
+  const timeShot = async (name) => {
+    const file = path.join(out, String(++n).padStart(2, '0') + '_' + name + '.png');
+    await page.locator('fieldset').first().screenshot({ path: file });
+    console.log(file);
+  };
+  await page.selectOption('select[name=timeZone]', '');
+  await page.fill('.lx-dt[data-for=earliest]', '2023-11-15T03:00');
+  await page.fill('.lx-dt[data-for=latest]', '2023-11-15T09:00');
+  await timeShot('time_picked_in_computer_zone');
+  await page.fill('input[name=earliest]', '-7d@d');
+  await page.fill('input[name=latest]', 'now');
+  await timeShot('time_relative');
+  await page.selectOption('select[name=timeZone]', 'America/New_York');
+  await page.fill('.lx-dt[data-for=earliest]', '2023-11-14T11:00');
+  await page.fill('.lx-dt[data-for=latest]', '2023-11-14T17:00');
+  await timeShot('time_picked_in_another_zone');
 } finally {
   await browser.close();
   proc.kill();
