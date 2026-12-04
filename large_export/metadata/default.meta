@@ -1,0 +1,9 @@
+# Everything in this app is readable by all roles; only admins can change it.
+# The exporter runs searches as the logged-in user, so normal role-based
+# access (indexes, search quotas, disk quotas) still applies.
+[]
+access = read : [ * ], write : [ admin, sc_admin ]
+export = none
+
+[views/large_export]
+access = read : [ * ], write : [ admin, sc_admin ]

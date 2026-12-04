@@ -1,0 +1,11 @@
+<dashboard version="1.1" script="large_export.js" stylesheet="large_export.css" hideEdit="true">
+  <label>Large Export</label>
+  <description>Export large search results as split, optionally gzipped files.</description>
+  <row>
+    <panel>
+      <html>
+        <div id="lx-root">Loading exporter…</div>
+      </html>
+    </panel>
+  </row>
+</dashboard>

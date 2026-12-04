@@ -1,0 +1,23 @@
+.lx { font-size: 13px; max-width: 1100px; }
+.lx-intro { margin-bottom: 10px; color: #3c444d; }
+.lx-caps:not(:empty), .lx-resume { background: #fff7e0; border: 1px solid #f1c75b; border-radius: 3px; padding: 8px 10px; margin-bottom: 10px; }
+.lx-resume button { margin-left: 6px; }
+.lx-section { border: 1px solid #d5d9dd; border-radius: 3px; padding: 8px 12px 10px; margin: 0 0 12px; }
+.lx-section legend { font-weight: 600; padding: 0 4px; width: auto; border: 0; margin: 0; font-size: 13px; }
+.lx-row label { display: inline-block; margin-right: 18px; }
+.lx-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 8px 12px; margin: 8px 0; }
+.lx label { font-weight: normal; }
+.lx-grid label, .lx-block { display: flex; flex-direction: column; gap: 3px; }
+.lx-block { margin-top: 6px; }
+.lx input[type="text"], .lx input:not([type]), .lx input[type="number"], .lx select, .lx textarea { width: 100%; box-sizing: border-box; height: auto; padding: 4px 6px; }
+.lx textarea { font-family: Menlo, Consolas, monospace; font-size: 12px; }
+.lx-check { display: block; margin-top: 6px; }
+.lx-check input { margin: 0 6px 0 0; vertical-align: middle; }
+.lx-actions { display: flex; gap: 8px; margin-bottom: 10px; }
+.lx-bar { height: 10px; background: #e1e6eb; border-radius: 5px; overflow: hidden; }
+.lx-bar-fill { height: 100%; width: 0; background: #5cc05c; transition: width .3s; }
+.lx-stats { margin: 6px 0; font-family: Menlo, Consolas, monospace; font-size: 12px; }
+.lx-log { max-height: 320px; overflow: auto; background: #f7f8fa; border: 1px solid #e1e6eb; padding: 6px 8px; font-size: 12px; white-space: pre-wrap; }
+.lx-log:empty { display: none; }
+.lx-log-warn { color: #a36200; }
+.lx-log-error { color: #c62828; font-weight: 600; }

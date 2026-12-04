@@ -1,1 +1,75 @@
-# App-downloader
+# App-downloader: large result exports for Splunk (Cloud)
+
+Splunk Cloud makes it hard to export search results that run to gigabytes: the UI export truncates or times out, results per job are capped, and you can't reach the search head's filesystem. This repo has two tools that split the work into small, resumable pieces and write **split, gzip-compressed files**:
+
+| | `large_export/`: Splunk app | `tools/splunk_export.py`: CLI |
+|---|---|---|
+| Runs | In the browser, through Splunk Web | Anywhere with Python 3.8+ |
+| Needs | App installed; Chrome/Edge recommended | REST API (8089) access plus a token |
+| Fetch method | Job per time slice, paged `/results` | Streaming `/search/v2/jobs/export` per slice |
+| Splitting | By size and/or rows, one ordered file sequence | By size and/or rows, per slice |
+| Resume | Checkpoint per file (in browser storage) | Checkpoint per slice (`manifest.json`) |
+| Server-side code | **None** (dashboard, JS, CSS) | n/a |
+
+See [docs/RESEARCH.md](docs/RESEARCH.md) for the problem analysis and the other methods considered (UI export, `outputcsv`/`dump`, SDKs, push-to-S3, DDSS, Ingest Actions/Edge Processor, DB Connect).
+
+## 1. The Splunk app (`large_export`)
+
+### Install
+```bash
+./tools/package_app.sh          # -> dist/large_export-1.0.0.tgz
+```
+- **Splunk Cloud**: Apps → Manage Apps → *Upload App* (private app). It goes through automated vetting. The app has no Python, no REST handlers, no inputs and no outbound connections, only a Simple XML dashboard with a JS/CSS file.
+- **Splunk Enterprise**: Apps → Install app from file, or untar into `$SPLUNK_HOME/etc/apps/`.
+
+### Use
+Open **Large Export** from the app menu.
+
+1. Enter the SPL, the time range and a **slice size**. Each slice runs as its own search job. Pick a size where a slice returns well under a few million rows (e.g. `15m` to `1h` for busy indexes).
+2. Pick the output: CSV or JSON Lines, gzip, split every *N* GB and/or *N* rows, an optional fixed field list.
+3. Click **Choose folder & start** (Chrome/Edge). Files stream straight to disk, so memory stays flat even for very large exports. In other browsers, **Start (download parts)** downloads each part as it completes (each part is held in memory first, so keep parts ≤ 250MB).
+4. **Pause** at any time. A **Resume** banner shows up on the page, even after a reload. Point it at the same folder.
+
+Or switch to **Results of an existing job (SID)** to page out a job you already ran.
+
+Output: `prefix_part00001.csv.gz`, `prefix_part00002.csv.gz`, … plus `prefix_manifest.json` with row counts per file and any warnings.
+
+### What it does for you
+- **Adaptive slicing.** If a slice's job is truncated (hit `max_count` or the disk quota and got auto-finalized), it's split in half and re-run, down to 1-minute slices.
+- **Parallelism.** Up to *N* slice jobs are dispatched ahead while the current one downloads. Files are still written in time order.
+- **Retries** with exponential backoff on network errors, 5xx and 429.
+- **Clean-up.** Each slice's job is deleted as soon as it has been downloaded, which frees your disk quota. Jobs from the "existing SID" mode are never deleted.
+- **Schema safety.** A CSV file's header never changes. New fields start a new file. Internal fields (`_bkt`, `_cd`, `_si`, …) are dropped by default.
+- **Warnings** when the SPL looks transforming (`stats`, `sort`, `dedup`, …), because time slicing would compute those per slice.
+
+Searches run as the logged-in user, so normal role permissions and quotas apply.
+
+## 2. The CLI (`tools/splunk_export.py`)
+
+Standard library only. On Splunk Cloud, enable REST API access for your IP first (Admin Config Service, `search-api` allow list) and create a token (Settings → Tokens).
+
+```bash
+export SPLUNK_TOKEN=...
+python3 tools/splunk_export.py \
+  --url https://<stack>.splunkcloud.com:8089 \
+  --search 'index=web sourcetype=access_combined | fields _time clientip status uri bytes' \
+  --earliest -30d@d --latest @d \
+  --slice 1h --parallel 4 \
+  --format csv --split-size 1GB \
+  --out ./web_export
+```
+- To **resume** after Ctrl-C or a failure, run the same command again. Finished slices are kept and unfinished ones are redone. `--restart` starts over.
+- `--dry-run` lists the slices; `--fields a,b,c` fixes the columns; `--format jsonl`; `--no-gzip`; `--split-rows N`.
+- `manifest.json` records every file with its row count, size and SHA-256. The exit code is `0` when complete and `2` if any slice failed after retries.
+
+## Tests
+
+The tests run both tools against `tests/mock_splunkd.py`, a small fake of the splunkd REST and Splunk Web proxy endpoints (including CSRF checks, `maxresultrows` paging, auto-finalized jobs, dropped streams and 503s).
+
+```bash
+python3 -m unittest tests.test_cli -v      # CLI: splitting, gzip, hashes, retry, resume
+node --test tests/test_engine.mjs          # app engine: slicing, adaptive split, pause/resume
+node tests/e2e_browser.mjs                 # real dashboard UI in Chromium (needs Playwright)
+```
+
+None of this has been run against a real Splunk instance yet. Before relying on it, do a small export against your stack and compare the row counts with `| stats count` over the same range.

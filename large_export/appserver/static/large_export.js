@@ -1,0 +1,1085 @@
+/*
+ * Large Export for Splunk - browser-side exporter.
+ *
+ * Runs entirely in the user's browser through Splunk Web's REST proxy
+ * (/<locale>/splunkd/__raw/...), so it needs no server-side code, no REST
+ * port (8089) access and no filesystem access on the search head. This is
+ * what makes it usable on Splunk Cloud.
+ *
+ * Strategy:
+ *   1. Resolve the time range and cut it into time slices.
+ *   2. Dispatch one search job per slice (a few ahead, in parallel).
+ *   3. If a job was truncated (max_count reached / auto-finalized), split
+ *      the slice in half and retry.
+ *   4. Page through each job's results (offset/count, <= maxresultrows).
+ *   5. Stream rows into part files that roll over by row count / size,
+ *      optionally gzip-compressed, written directly to a local folder
+ *      (File System Access API) or downloaded one by one (fallback).
+ *   6. Checkpoint after every closed part so an interrupted export can
+ *      be resumed.
+ *
+ * The file is UMD-ish: in Node it exports the core (for unit tests); in a
+ * browser it exposes window.LargeExport and mounts the UI into #lx-root.
+ */
+(function (root, factory) {
+  'use strict';
+  var core = factory();
+  if (typeof module === 'object' && module.exports) {
+    module.exports = core;
+  } else {
+    root.LargeExport = core;
+    if (typeof document !== 'undefined') core.autoMount();
+  }
+})(typeof self !== 'undefined' ? self : this, function () {
+  'use strict';
+
+  var VERSION = '1.0.0';
+  var CHECKPOINT_KEY = 'large_export:checkpoint:v1';
+  var INTERNAL_KEEP = { _time: true, _raw: true };
+  var TRANSFORMING_RE = /\|\s*(stats|chart|timechart|top|rare|dedup|sort|head|tail|transaction|eventstats|streamstats|join|append|appendcols|tstats|inputlookup|rest|dbinspect|metadata|geostats|xyseries|untable)\b/i;
+
+  // ------------------------------------------------------------------
+  // Small helpers
+  // ------------------------------------------------------------------
+
+  function parseDuration(str) {
+    if (str === undefined || str === null) return 0;
+    var s = String(str).trim().toLowerCase();
+    if (s === '' || s === '0') return 0;
+    var m = /^(\d+(?:\.\d+)?)\s*(s|sec|m|min|h|hr|d|day|w|week)?s?$/.exec(s);
+    if (!m) throw new Error('Invalid duration: "' + str + '" (use e.g. 30m, 1h, 1d)');
+    var n = parseFloat(m[1]);
+    var unit = (m[2] || 's')[0];
+    var mult = { s: 1, m: 60, h: 3600, d: 86400, w: 604800 }[unit];
+    return Math.round(n * mult);
+  }
+
+  function parseSize(str) {
+    if (str === undefined || str === null) return 0;
+    var s = String(str).trim().toLowerCase();
+    if (s === '' || s === '0') return 0;
+    var m = /^(\d+(?:\.\d+)?)\s*(b|k|kb|kib|m|mb|mib|g|gb|gib|t|tb|tib)?$/.exec(s);
+    if (!m) throw new Error('Invalid size: "' + str + '" (use e.g. 500MB, 2GB)');
+    var mult = { b: 1, k: 1024, m: Math.pow(1024, 2), g: Math.pow(1024, 3), t: Math.pow(1024, 4) }[(m[2] || 'b')[0]];
+    return Math.floor(parseFloat(m[1]) * mult);
+  }
+
+  function formatBytes(n) {
+    if (!n) return '0 B';
+    var units = ['B', 'KB', 'MB', 'GB', 'TB'];
+    var i = Math.min(units.length - 1, Math.floor(Math.log(n) / Math.log(1024)));
+    return (n / Math.pow(1024, i)).toFixed(i ? 1 : 0) + ' ' + units[i];
+  }
+
+  function formatEpoch(t) {
+    // Splunk accepts fractional epoch seconds for earliest_time/latest_time.
+    return String(Math.round(t * 1000) / 1000);
+  }
+
+  function pad(n, w) {
+    var s = String(n);
+    while (s.length < w) s = '0' + s;
+    return s;
+  }
+
+  function normalizeSearch(spl) {
+    var s = String(spl || '').trim();
+    if (!s) throw new Error('Search string is empty');
+    if (s.charAt(0) === '|' || /^search\s/i.test(s)) return s;
+    return 'search ' + s;
+  }
+
+  function looksTransforming(spl) {
+    return TRANSFORMING_RE.test(String(spl || ''));
+  }
+
+  function planSlices(min, max, sliceSec) {
+    if (!(max > min)) throw new Error('Empty time range (earliest >= latest)');
+    if (!sliceSec || sliceSec <= 0) return [{ earliest: min, latest: max }];
+    var out = [];
+    for (var t = min; t < max; t += sliceSec) {
+      out.push({ earliest: t, latest: Math.min(max, t + sliceSec) });
+    }
+    return out;
+  }
+
+  function isInternalField(name) {
+    return name.charAt(0) === '_' && !INTERNAL_KEEP[name];
+  }
+
+  function csvCell(v) {
+    if (v === null || v === undefined) return '';
+    if (Array.isArray(v)) v = v.join('\n'); // Splunk's own CSV joins multivalues with newlines
+    v = String(v);
+    if (/[",\r\n]/.test(v) || /^\s|\s$/.test(v)) return '"' + v.replace(/"/g, '""') + '"';
+    return v;
+  }
+
+  function csvLine(values) {
+    var out = new Array(values.length);
+    for (var i = 0; i < values.length; i++) out[i] = csvCell(values[i]);
+    return out.join(',') + '\n';
+  }
+
+  function sleep(ms, signal) {
+    return new Promise(function (resolve, reject) {
+      if (signal && signal.aborted) return reject(abortError());
+      var t = setTimeout(function () {
+        if (signal) signal.removeEventListener('abort', onAbort);
+        resolve();
+      }, ms);
+      function onAbort() { clearTimeout(t); reject(abortError()); }
+      if (signal) signal.addEventListener('abort', onAbort, { once: true });
+    });
+  }
+
+  function abortError() {
+    var e = new Error('Export paused/cancelled');
+    e.name = 'AbortError';
+    return e;
+  }
+
+  function isAbort(e) { return e && e.name === 'AbortError'; }
+
+  async function retry(fn, opts) {
+    opts = opts || {};
+    var tries = opts.tries || 5;
+    var delay = opts.baseDelay === undefined ? 1000 : opts.baseDelay;
+    for (var attempt = 1; ; attempt++) {
+      try {
+        return await fn();
+      } catch (e) {
+        if (isAbort(e) || e.retryable === false || attempt >= tries) throw e;
+        if (opts.log) opts.log('warn', 'Request failed (' + e.message + '), retrying in ' + Math.round(delay / 1000) + 's (attempt ' + (attempt + 1) + '/' + tries + ')');
+        await sleep(delay, opts.signal);
+        delay = Math.min(delay * 2, 30000);
+      }
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // Sinks: where bytes go. A sink factory has open(name) -> sink, where
+  // sink = { write(Uint8Array), close(), abort() } (all may be async).
+  // ------------------------------------------------------------------
+
+  /** Wraps a sink so everything written to it is gzip-compressed. */
+  function gzipSink(inner) {
+    if (typeof CompressionStream === 'undefined') throw new Error('This browser does not support CompressionStream (gzip)');
+    var cs = new CompressionStream('gzip');
+    var writer = cs.writable.getWriter();
+    var reader = cs.readable.getReader();
+    var pumpError = null;
+    var pump = (async function () {
+      try {
+        for (;;) {
+          var r = await reader.read();
+          if (r.done) break;
+          await inner.write(r.value);
+        }
+      } catch (e) {
+        pumpError = e;
+        try { await reader.cancel(e); } catch (ignore) { /* already errored */ }
+        throw e;
+      }
+    })();
+    pump.catch(function () {});
+    return {
+      write: async function (u8) {
+        if (pumpError) throw pumpError;
+        await writer.ready;
+        await writer.write(u8);
+      },
+      close: async function () {
+        if (pumpError) throw pumpError;
+        await writer.close();
+        await pump;
+        return inner.close();
+      },
+      abort: async function () {
+        try { await writer.abort(); } catch (ignore) { /* noop */ }
+        if (inner.abort) await inner.abort();
+      }
+    };
+  }
+
+  /** Writes files straight into a folder picked with showDirectoryPicker(). */
+  function directorySinkFactory(dirHandle) {
+    return {
+      kind: 'folder',
+      open: async function (name) {
+        var fh = await dirHandle.getFileHandle(name, { create: true });
+        var w = await fh.createWritable({ keepExistingData: false });
+        return {
+          write: function (u8) { return w.write(u8); },
+          close: function () { return w.close(); },
+          abort: function () { return w.abort(); }
+        };
+      }
+    };
+  }
+
+  /** Fallback: buffers each part in memory as a Blob and downloads it on close. */
+  function downloadSinkFactory(doc) {
+    return {
+      kind: 'download',
+      open: async function (name) {
+        var chunks = [];
+        return {
+          write: function (u8) { chunks.push(u8); },
+          close: function () {
+            var blob = new Blob(chunks, { type: 'application/octet-stream' });
+            chunks = [];
+            var url = URL.createObjectURL(blob);
+            var a = doc.createElement('a');
+            a.href = url;
+            a.download = name;
+            a.style.display = 'none';
+            doc.body.appendChild(a);
+            a.click();
+            setTimeout(function () { URL.revokeObjectURL(url); a.remove(); }, 120000);
+          },
+          abort: function () { chunks = []; }
+        };
+      }
+    };
+  }
+
+  /** In-memory sink, used by tests. */
+  function memorySinkFactory() {
+    var files = {};
+    return {
+      kind: 'memory',
+      files: files,
+      open: async function (name) {
+        var chunks = [];
+        return {
+          write: function (u8) { chunks.push(u8); },
+          close: function () {
+            var len = chunks.reduce(function (a, c) { return a + c.length; }, 0);
+            var buf = new Uint8Array(len);
+            var o = 0;
+            chunks.forEach(function (c) { buf.set(c, o); o += c.length; });
+            files[name] = buf;
+          },
+          abort: function () { chunks = []; }
+        };
+      }
+    };
+  }
+
+  // ------------------------------------------------------------------
+  // PartManager: turns pages of rows into rolling part files.
+  // ------------------------------------------------------------------
+
+  function PartManager(opts) {
+    this.sinkFactory = opts.sinkFactory;
+    this.prefix = opts.prefix;
+    this.format = opts.format === 'jsonl' ? 'jsonl' : 'csv';
+    this.gzip = !!opts.gzip;
+    this.maxRows = opts.maxRows || 0;
+    this.maxBytes = opts.maxBytes || 0;
+    this.dropInternal = opts.dropInternal !== false;
+    this.fixedFields = opts.fieldList && opts.fieldList.length ? opts.fieldList.slice() : null;
+    this.nextIndex = opts.startIndex || 1;
+    this.onClose = opts.onClose || function () {};
+    this.encoder = new TextEncoder();
+    this.current = null; // { index, name, sink, rows, bytes, header, buf, bufBytes }
+    this.uncommittedRows = 0;
+  }
+
+  PartManager.prototype.fileName = function (index) {
+    var ext = this.format === 'csv' ? '.csv' : '.jsonl';
+    return this.prefix + '_part' + pad(index, 5) + ext + (this.gzip ? '.gz' : '');
+  };
+
+  PartManager.prototype._open = async function (header) {
+    var index = this.nextIndex++;
+    var name = this.fileName(index);
+    var sink = await this.sinkFactory.open(name);
+    if (this.gzip) sink = gzipSink(sink);
+    this.current = { index: index, name: name, sink: sink, rows: 0, bytes: 0, header: header, buf: [], bufBytes: 0, first: null };
+    if (this.format === 'csv' && header) this._push(this.encoder.encode(csvLine(header)));
+  };
+
+  PartManager.prototype._push = function (u8) {
+    var c = this.current;
+    c.buf.push(u8);
+    c.bufBytes += u8.length;
+    c.bytes += u8.length;
+  };
+
+  PartManager.prototype._flush = async function () {
+    var c = this.current;
+    if (!c || !c.bufBytes) return;
+    var merged = new Uint8Array(c.bufBytes);
+    var o = 0;
+    for (var i = 0; i < c.buf.length; i++) { merged.set(c.buf[i], o); o += c.buf[i].length; }
+    c.buf = [];
+    c.bufBytes = 0;
+    await c.sink.write(merged);
+  };
+
+  /** Close (commit) the current part. `position` is where the next unwritten row is. */
+  PartManager.prototype.close = async function (position) {
+    var c = this.current;
+    if (!c) return null;
+    await this._flush();
+    await c.sink.close();
+    this.current = null;
+    this.uncommittedRows = 0;
+    var info = { index: c.index, file: c.name, rows: c.rows, bytes_uncompressed: c.bytes, header: c.header || undefined, first: c.first, next: position };
+    await this.onClose(info, position);
+    return info;
+  };
+
+  /** Discard the current part (used when a write fails half-way). */
+  PartManager.prototype.abort = async function () {
+    var c = this.current;
+    if (!c) return;
+    this.current = null;
+    this.uncommittedRows = 0;
+    this.nextIndex = c.index; // re-use the number on resume
+    try { await c.sink.abort(); } catch (ignore) { /* noop */ }
+  };
+
+  PartManager.prototype._columns = function (fields) {
+    var self = this;
+    var names;
+    if (this.fixedFields) {
+      names = this.fixedFields;
+    } else {
+      names = fields.filter(function (f) { return !(self.dropInternal && isInternalField(f)); });
+    }
+    return names;
+  };
+
+  /**
+   * Add a page of results.
+   * fields: array of field names; rows: array of value arrays (json_rows).
+   * posAt(i): the resume position of row i (used if a part closes before it).
+   */
+  PartManager.prototype.addPage = async function (fields, rows, posAt) {
+    if (!rows.length) return;
+    var idx = {};
+    for (var f = 0; f < fields.length; f++) idx[fields[f]] = f;
+    var cols = this._columns(fields);
+
+    if (this.format === 'csv') {
+      // If this page has columns the open part's header lacks, start a new part.
+      if (this.current) {
+        var hdr = this.current.header;
+        var hset = {};
+        for (var h = 0; h < hdr.length; h++) hset[hdr[h]] = true;
+        var missing = cols.some(function (c) { return !hset[c]; });
+        if (missing) {
+          await this.close(posAt(0));
+        } else {
+          cols = hdr;
+        }
+      }
+    }
+    var map = cols.map(function (c) { return idx.hasOwnProperty(c) ? idx[c] : -1; });
+
+    for (var r = 0; r < rows.length; r++) {
+      var row = rows[r];
+      var line;
+      if (this.format === 'csv') {
+        var vals = new Array(map.length);
+        for (var k = 0; k < map.length; k++) vals[k] = map[k] < 0 ? null : row[map[k]];
+        line = csvLine(vals);
+      } else {
+        var obj = {};
+        for (var j = 0; j < map.length; j++) {
+          if (map[j] < 0) continue;
+          var v = row[map[j]];
+          if (v !== null && v !== undefined) obj[cols[j]] = v;
+        }
+        line = JSON.stringify(obj) + '\n';
+      }
+      var bytes = this.encoder.encode(line);
+      var c = this.current;
+      if (c && c.rows > 0 && ((this.maxRows && c.rows >= this.maxRows) || (this.maxBytes && c.bytes + bytes.length > this.maxBytes))) {
+        await this.close(posAt(r));
+        c = null;
+      }
+      if (!this.current) await this._open(this.format === 'csv' ? cols.slice() : null);
+      c = this.current;
+      if (!c.first) c.first = posAt(r);
+      this._push(bytes);
+      c.rows++;
+      this.uncommittedRows++;
+      if (c.bufBytes >= 4 * 1024 * 1024) await this._flush();
+    }
+    await this._flush();
+  };
+
+  // ------------------------------------------------------------------
+  // Splunk Web REST client (goes through /<locale>/splunkd/__raw/...)
+  // ------------------------------------------------------------------
+
+  function readCookie(doc, re) {
+    var m = re.exec(doc.cookie || '');
+    return m ? decodeURIComponent(m[1]) : null;
+  }
+
+  function SplunkWebApi(opts) {
+    this.base = opts.base;                 // e.g. "/en-US" (whatever precedes /app/ in the URL)
+    this.app = opts.app || 'search';       // namespace for macros/lookups
+    this.owner = opts.owner || '-';
+    this.doc = opts.document;
+    this.fetch = opts.fetch || fetch.bind(typeof window !== 'undefined' ? window : globalThis);
+    this.pollMs = opts.pollMs || 1000;
+  }
+
+  SplunkWebApi.prototype._url = function (path, params) {
+    var url = this.base + '/splunkd/__raw/servicesNS/' + encodeURIComponent(this.owner) + '/' + encodeURIComponent(this.app) + '/' + path;
+    if (params) url += (url.indexOf('?') < 0 ? '?' : '&') + params.toString();
+    return url;
+  };
+
+  SplunkWebApi.prototype.request = async function (method, path, query, body, signal) {
+    var headers = { 'X-Requested-With': 'XMLHttpRequest', 'Accept': 'application/json' };
+    var formKey = this.doc ? readCookie(this.doc, /splunkweb_csrf_token_\d+=([^;]+)/) : null;
+    if (formKey) headers['X-Splunk-Form-Key'] = formKey;
+    var init = { method: method, headers: headers, credentials: 'same-origin', signal: signal };
+    if (body) {
+      headers['Content-Type'] = 'application/x-www-form-urlencoded';
+      init.body = body.toString();
+    }
+    var resp;
+    try {
+      resp = await this.fetch(this._url(path, query), init);
+    } catch (e) {
+      if (isAbort(e)) throw e;
+      var ne = new Error('Network error: ' + e.message);
+      ne.retryable = true;
+      throw ne;
+    }
+    var text = await resp.text();
+    var data = null;
+    try { data = text ? JSON.parse(text) : null; } catch (ignore) { /* non-JSON */ }
+    if (!resp.ok) {
+      var msg = data && data.messages && data.messages.length ? data.messages.map(function (m) { return m.text; }).join('; ') : (text || '').slice(0, 300);
+      var err = new Error('HTTP ' + resp.status + ' ' + method + ' ' + path + ': ' + msg);
+      err.status = resp.status;
+      err.retryable = resp.status >= 500 || resp.status === 429;
+      throw err;
+    }
+    return data;
+  };
+
+  /** Resolve earliest/latest (relative or absolute) to epoch seconds via addinfo. */
+  SplunkWebApi.prototype.resolveRange = async function (earliest, latest, signal) {
+    var body = new URLSearchParams();
+    body.set('search', '| makeresults | addinfo | table info_min_time info_max_time');
+    body.set('exec_mode', 'oneshot');
+    body.set('output_mode', 'json');
+    if (earliest) body.set('earliest_time', earliest);
+    if (latest) body.set('latest_time', latest);
+    var data = await this.request('POST', 'search/jobs', new URLSearchParams({ output_mode: 'json' }), body, signal);
+    var r = data && data.results && data.results[0];
+    if (!r) throw new Error('Could not resolve time range');
+    var min = parseFloat(r.info_min_time);
+    var max = String(r.info_max_time) === '+Infinity' ? Date.now() / 1000 : parseFloat(r.info_max_time);
+    return { min: min, max: max };
+  };
+
+  SplunkWebApi.prototype.dispatch = async function (o, signal) {
+    var body = new URLSearchParams();
+    body.set('search', o.search);
+    body.set('exec_mode', 'normal');
+    body.set('preview', 'false');
+    body.set('timeout', String(o.ttl || 86400));
+    if (o.maxCount) body.set('max_count', String(o.maxCount));
+    if (o.earliest !== undefined && o.earliest !== null) body.set('earliest_time', formatEpoch(o.earliest));
+    if (o.latest !== undefined && o.latest !== null) body.set('latest_time', formatEpoch(o.latest));
+    if (o.allFields) body.set('rf', '*');
+    var data = await this.request('POST', 'search/jobs', new URLSearchParams({ output_mode: 'json' }), body, signal);
+    if (!data || !data.sid) throw new Error('Dispatch returned no sid');
+    return data.sid;
+  };
+
+  SplunkWebApi.prototype.getJob = async function (sid, signal) {
+    var data = await this.request('GET', 'search/jobs/' + encodeURIComponent(sid), new URLSearchParams({ output_mode: 'json' }), null, signal);
+    var c = data && data.entry && data.entry[0] && data.entry[0].content;
+    if (!c) throw new Error('Job ' + sid + ' not found');
+    return c;
+  };
+
+  SplunkWebApi.prototype.waitForJob = async function (sid, onTick, signal) {
+    var delay = this.pollMs;
+    for (;;) {
+      var c = await retry(this.getJob.bind(this, sid, signal), { signal: signal });
+      if (c.isFailed || c.dispatchState === 'FAILED') {
+        var msgs = (c.messages && (c.messages.fatal || c.messages.error)) || [];
+        throw new Error('Search job ' + sid + ' failed: ' + (Array.isArray(msgs) ? msgs.join('; ') : String(msgs)));
+      }
+      if (c.isDone || c.dispatchState === 'DONE') return c;
+      if (onTick) onTick(c);
+      await sleep(delay, signal);
+      delay = Math.min(delay * 1.5, 5000);
+    }
+  };
+
+  SplunkWebApi.prototype.fetchPage = async function (sid, offset, count, fieldList, signal) {
+    var q = new URLSearchParams({ output_mode: 'json_rows', offset: String(offset), count: String(count) });
+    if (fieldList && fieldList.length) fieldList.forEach(function (f) { q.append('f', f); });
+    var data = await this.request('GET', 'search/jobs/' + encodeURIComponent(sid) + '/results', q, null, signal);
+    var fields = ((data && data.fields) || []).map(function (f) { return typeof f === 'string' ? f : f.name; });
+    return { fields: fields, rows: (data && data.rows) || [] };
+  };
+
+  SplunkWebApi.prototype.deleteJob = async function (sid) {
+    await this.request('DELETE', 'search/jobs/' + encodeURIComponent(sid), new URLSearchParams({ output_mode: 'json' }), null);
+  };
+
+  // ------------------------------------------------------------------
+  // Checkpoint stores
+  // ------------------------------------------------------------------
+
+  function localStorageCheckpoints(storage) {
+    return {
+      load: function () { try { return JSON.parse(storage.getItem(CHECKPOINT_KEY)); } catch (e) { return null; } },
+      save: function (s) { storage.setItem(CHECKPOINT_KEY, JSON.stringify(s)); },
+      clear: function () { storage.removeItem(CHECKPOINT_KEY); }
+    };
+  }
+
+  function memoryCheckpoints() {
+    var v = null;
+    return {
+      load: function () { return v ? JSON.parse(v) : null; },
+      save: function (s) { v = JSON.stringify(s); },
+      clear: function () { v = null; }
+    };
+  }
+
+  // ------------------------------------------------------------------
+  // Export engine
+  // ------------------------------------------------------------------
+
+  var DEFAULTS = {
+    app: 'search',
+    sliceSec: 3600,
+    minSliceSec: 60,
+    parallel: 2,
+    pageSize: 50000,
+    maxCount: 5000000,
+    format: 'csv',
+    gzip: true,
+    maxRows: 0,
+    maxBytes: 1024 * 1024 * 1024,
+    dropInternal: true,
+    allFields: false,
+    fieldList: [],
+    ttl: 86400
+  };
+
+  function normalizeConfig(cfg) {
+    var out = {};
+    Object.keys(DEFAULTS).forEach(function (k) { out[k] = DEFAULTS[k]; });
+    Object.keys(cfg || {}).forEach(function (k) { if (cfg[k] !== undefined) out[k] = cfg[k]; });
+    if (!out.sid) out.search = normalizeSearch(out.search);
+    if (!out.prefix) out.prefix = 'export_' + new Date().toISOString().replace(/[-:]/g, '').replace(/\..*$/, '').replace('T', '_');
+    out.prefix = String(out.prefix).replace(/[^A-Za-z0-9._-]+/g, '_');
+    out.parallel = Math.max(1, Math.min(8, out.parallel | 0));
+    out.pageSize = Math.max(1, out.pageSize | 0);
+    return out;
+  }
+
+  /**
+   * Run (or resume) an export.
+   * ctx: { api, sinkFactory, config, checkpoints, resumeFrom?, signal?, log?(level,msg), onProgress?(p) }
+   * Resolves with the manifest object.
+   */
+  async function runExport(ctx) {
+    var api = ctx.api;
+    var log = ctx.log || function () {};
+    var progress = ctx.onProgress || function () {};
+    var checkpoints = ctx.checkpoints || memoryCheckpoints();
+    var signal = ctx.signal;
+    var state;
+
+    function checkAbort() { if (signal && signal.aborted) throw abortError(); }
+
+    if (ctx.resumeFrom) {
+      state = JSON.parse(JSON.stringify(ctx.resumeFrom));
+      log('info', 'Resuming export "' + state.config.prefix + '" at slice ' + (state.resume.slice + 1) + '/' + state.slices.length + ', row offset ' + state.resume.offset + ', next part #' + state.nextPart);
+    } else {
+      var cfg = normalizeConfig(ctx.config);
+      var slices;
+      if (cfg.sid) {
+        slices = [{ existingSid: cfg.sid }];
+        log('info', 'Exporting results of existing job ' + cfg.sid);
+      } else {
+        var range = await retry(function () { return api.resolveRange(cfg.earliest, cfg.latest, signal); }, { signal: signal, log: log });
+        if (!(range.min > 0)) throw new Error('The time range must have a bounded earliest time (got "all time"). Set Earliest, e.g. -30d@d.');
+        slices = planSlices(range.min, range.max, cfg.sliceSec);
+        log('info', 'Time range ' + new Date(range.min * 1000).toISOString() + ' -> ' + new Date(range.max * 1000).toISOString() + ' split into ' + slices.length + ' slice(s)');
+        if (cfg.sliceSec > 0 && slices.length > 1 && looksTransforming(cfg.search)) {
+          log('warn', 'The search looks like it contains a transforming/ordering command. Each time slice is a separate search, so stats/sort/dedup/head results are computed per slice. Set Slice size to 0 if you need one global result.');
+        }
+      }
+      state = {
+        version: 1, tool: 'large_export', toolVersion: VERSION,
+        config: cfg, slices: slices,
+        resume: { slice: 0, offset: 0, sid: null },
+        nextPart: 1, parts: [], warnings: [],
+        startedAt: new Date().toISOString()
+      };
+    }
+
+    var cfg2 = state.config;
+    var slices2 = state.slices;
+    var committedRows = state.parts.reduce(function (a, p) { return a + p.rows; }, 0);
+    var committedBytes = state.parts.reduce(function (a, p) { return a + p.bytes_uncompressed; }, 0);
+    var startTime = Date.now();
+    var rowsThisRun = 0;
+
+    function warn(msg) { state.warnings.push(msg); log('warn', msg); }
+
+    var pm = new PartManager({
+      sinkFactory: ctx.sinkFactory,
+      prefix: cfg2.prefix,
+      format: cfg2.format,
+      gzip: cfg2.gzip,
+      maxRows: cfg2.maxRows,
+      maxBytes: cfg2.maxBytes,
+      dropInternal: cfg2.dropInternal,
+      fieldList: cfg2.fieldList,
+      startIndex: state.nextPart,
+      onClose: function (info, pos) {
+        state.parts.push(info);
+        state.nextPart = info.index + 1;
+        state.resume = pos;
+        committedRows += info.rows;
+        committedBytes += info.bytes_uncompressed;
+        checkpoints.save(state);
+        log('info', 'Wrote ' + info.file + ' (' + info.rows.toLocaleString() + ' rows, ' + formatBytes(info.bytes_uncompressed) + ' uncompressed)');
+      }
+    });
+
+    function emitProgress(extra) {
+      var openRows = pm.current ? pm.current.rows : 0;
+      var openBytes = pm.current ? pm.current.bytes : 0;
+      var elapsed = (Date.now() - startTime) / 1000;
+      var p = {
+        slice: Math.min(cursor.slice, slices2.length), slices: slices2.length,
+        rows: committedRows + openRows, bytes: committedBytes + openBytes,
+        parts: state.parts.length + (pm.current ? 1 : 0),
+        rowsPerSec: elapsed > 0 ? rowsThisRun / elapsed : 0
+      };
+      if (extra) Object.keys(extra).forEach(function (k) { p[k] = extra[k]; });
+      progress(p);
+    }
+
+    async function acquire(slice, reuseSid) {
+      if (slice.existingSid) {
+        var j0 = await api.waitForJob(slice.existingSid, null, signal);
+        return { sid: slice.existingSid, job: j0, owned: false, reused: true };
+      }
+      if (reuseSid) {
+        try {
+          var j1 = await api.getJob(reuseSid, signal);
+          if (j1.isDone || j1.dispatchState === 'DONE') return { sid: reuseSid, job: j1, owned: true, reused: true };
+        } catch (e) {
+          if (isAbort(e)) throw e;
+        }
+      }
+      var sid = await retry(function () {
+        return api.dispatch({ search: cfg2.search, earliest: slice.earliest, latest: slice.latest, maxCount: cfg2.maxCount, allFields: cfg2.allFields, ttl: cfg2.ttl }, signal);
+      }, { signal: signal, log: log });
+      try {
+        var job = await api.waitForJob(sid, function (c) {
+          if (slice === slices2[cursor.slice]) emitProgress({ phase: 'searching', jobProgress: c.doneProgress });
+        }, signal);
+        return { sid: sid, job: job, owned: true, reused: false };
+      } catch (e) {
+        api.deleteJob(sid).catch(function () {});
+        throw e;
+      }
+    }
+
+    var cursor = { slice: state.resume.slice, offset: state.resume.offset, sid: state.resume.sid };
+    var inflight = new Map();
+    var inAddPage = false;
+    var finished = false;
+
+    function launch(slice, reuseSid) {
+      if (inflight.has(slice)) return;
+      var p = acquire(slice, reuseSid);
+      p.catch(function () {});
+      inflight.set(slice, p);
+    }
+
+    try {
+      var i = cursor.slice;
+      var skip = cursor.offset;
+      var reuseSid = cursor.sid;
+      while (i < slices2.length) {
+        checkAbort();
+        launch(slices2[i], reuseSid);
+        for (var k = i + 1; k < Math.min(slices2.length, i + cfg2.parallel); k++) launch(slices2[k], null);
+
+        var s = slices2[i];
+        emitProgress({ phase: 'searching' });
+        var res;
+        try { res = await inflight.get(s); } finally { inflight.delete(s); }
+        checkAbort();
+
+        var job = res.job;
+        var total = parseInt(job.resultCount, 10) || 0;
+        var truncated = job.isFinalized === true || job.isFinalized === 1 || job.isFinalized === '1' ||
+          (cfg2.maxCount > 0 && total >= cfg2.maxCount);
+        var label = s.existingSid ? 'job ' + s.existingSid : 'slice ' + (i + 1) + '/' + slices2.length + ' [' + new Date(s.earliest * 1000).toISOString() + ' .. ' + new Date(s.latest * 1000).toISOString() + ')';
+
+        if (truncated && !s.existingSid && skip === 0 && (s.latest - s.earliest) / 2 >= cfg2.minSliceSec) {
+          var mid = s.earliest + Math.floor((s.latest - s.earliest) / 2);
+          log('warn', label + ' hit the result limit (' + total.toLocaleString() + ' results' + (job.isFinalized ? ', finalized' : '') + '); splitting it in two and retrying');
+          if (res.owned) api.deleteJob(res.sid).catch(function () {});
+          slices2.splice(i, 1, { earliest: s.earliest, latest: mid }, { earliest: mid, latest: s.latest });
+          continue;
+        }
+        if (truncated) warn(label + ' may be truncated (' + total.toLocaleString() + ' results, max_count=' + cfg2.maxCount + ', finalized=' + !!job.isFinalized + '). Use a smaller slice or raise max_count.');
+        if (skip > 0 && !res.reused) {
+          warn(label + ': the original job expired, so the slice was re-run and its first ' + skip.toLocaleString() + ' rows skipped. This is exact only if the search returns rows in a stable order.');
+        }
+
+        log('info', label + ': ' + total.toLocaleString() + ' results' + (skip ? ' (resuming at row ' + skip.toLocaleString() + ')' : ''));
+        var offset = skip;
+        cursor = { slice: i, offset: offset, sid: res.sid };
+        while (offset < total) {
+          checkAbort();
+          var page = await retry(function () { return api.fetchPage(res.sid, offset, cfg2.pageSize, cfg2.fieldList, signal); }, { signal: signal, log: log });
+          if (!page.rows.length) {
+            warn(label + ': Splunk returned no rows at offset ' + offset + ' of ' + total + '; continuing with next slice');
+            break;
+          }
+          var base = offset;
+          var sliceIdx = i;
+          var sid = res.sid;
+          inAddPage = true;
+          await pm.addPage(page.fields, page.rows, function (r) { return { slice: sliceIdx, offset: base + r, sid: sid }; });
+          inAddPage = false;
+          offset += page.rows.length;
+          rowsThisRun += page.rows.length;
+          cursor = { slice: i, offset: offset, sid: res.sid };
+          emitProgress({ phase: 'downloading', sliceRows: offset, sliceTotal: total });
+        }
+        if (res.owned) api.deleteJob(res.sid).catch(function () {});
+        i++;
+        skip = 0;
+        reuseSid = null;
+        cursor = { slice: i, offset: 0, sid: null };
+      }
+
+      await pm.close(cursor);
+      finished = true;
+    } catch (err) {
+      // Cancel jobs dispatched ahead.
+      inflight.forEach(function (p) {
+        p.then(function (r) { if (r.owned) api.deleteJob(r.sid).catch(function () {}); }, function () {});
+      });
+      if (inAddPage) {
+        await pm.abort();
+      } else {
+        try {
+          if (pm.current) await pm.close(cursor);
+          else { state.resume = cursor; checkpoints.save(state); }
+        } catch (e2) {
+          log('error', 'Could not finalize the open part: ' + e2.message);
+          await pm.abort();
+        }
+      }
+      throw err;
+    }
+
+    if (finished) {
+      var manifest = {
+        tool: 'large_export', version: VERSION,
+        search: cfg2.search || null, sid: cfg2.sid || null,
+        earliest: cfg2.earliest || null, latest: cfg2.latest || null,
+        format: cfg2.format, gzip: cfg2.gzip,
+        slices: slices2.length,
+        rows: state.parts.reduce(function (a, p) { return a + p.rows; }, 0),
+        bytes_uncompressed: state.parts.reduce(function (a, p) { return a + p.bytes_uncompressed; }, 0),
+        parts: state.parts.map(function (p) { return { file: p.file, rows: p.rows, bytes_uncompressed: p.bytes_uncompressed }; }),
+        warnings: state.warnings,
+        startedAt: state.startedAt,
+        finishedAt: new Date().toISOString()
+      };
+      var ms = await ctx.sinkFactory.open(cfg2.prefix + '_manifest.json');
+      await ms.write(new TextEncoder().encode(JSON.stringify(manifest, null, 2) + '\n'));
+      await ms.close();
+      checkpoints.clear();
+      emitProgress({ phase: 'done' });
+      log('info', 'Done: ' + manifest.rows.toLocaleString() + ' rows in ' + manifest.parts.length + ' file(s)');
+      return manifest;
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // UI
+  // ------------------------------------------------------------------
+
+  var FORM_HTML = [
+    '<div class="lx">',
+    '  <div class="lx-intro">Export large search results in pieces. The search is split into time slices, each slice runs as its own job, and results are paged and written as split (optionally gzipped) files. In Chrome/Edge files stream straight into a folder you choose; other browsers download each part.</div>',
+    '  <div class="lx-caps"></div>',
+    '  <div class="lx-resume" hidden></div>',
+    '  <fieldset class="lx-section"><legend>What to export</legend>',
+    '    <div class="lx-row"><label><input type="radio" name="lx-mode" value="search" checked> Run a search</label>',
+    '      <label><input type="radio" name="lx-mode" value="sid"> Results of an existing job (SID)</label></div>',
+    '    <div class="lx-mode-search">',
+    '      <label class="lx-block">Search (SPL)<textarea name="search" rows="4" spellcheck="false" placeholder="index=main sourcetype=access_combined | fields _time host status uri"></textarea></label>',
+    '      <div class="lx-grid">',
+    '        <label>Earliest<input name="earliest" value="-24h@h"></label>',
+    '        <label>Latest<input name="latest" value="now"></label>',
+    '        <label title="Each slice runs as a separate search job. 0 = no slicing (needed for global stats/sort/dedup).">Slice size (0 = none)<input name="slice" value="1h"></label>',
+    '        <label>Parallel jobs<input name="parallel" type="number" min="1" max="8" value="2"></label>',
+    '        <label>App context<input name="app" value="search"></label>',
+    '        <label>max_count per job<input name="maxCount" type="number" min="0" value="5000000"></label>',
+    '      </div>',
+    '      <label class="lx-check"><input type="checkbox" name="allFields"> Extract all fields (rf=*). Slower; only needed for raw event searches without an explicit field list.</label>',
+    '    </div>',
+    '    <div class="lx-mode-sid" hidden><label>Search job ID (SID)<input name="sid" placeholder="1733300000.12345"></label></div>',
+    '  </fieldset>',
+    '  <fieldset class="lx-section"><legend>Output</legend>',
+    '    <div class="lx-grid">',
+    '      <label>Format<select name="format"><option value="csv">CSV</option><option value="jsonl">JSON Lines</option></select></label>',
+    '      <label>Split every N MB/GB<input name="maxBytes" value="1GB"></label>',
+    '      <label>Split every N rows<input name="maxRows" value="0"></label>',
+    '      <label>Rows per request<input name="pageSize" type="number" min="1" value="50000"></label>',
+    '      <label>File name prefix<input name="prefix" value=""></label>',
+    '    </div>',
+    '    <label class="lx-block">Fields (optional, comma-separated: fixes the column order and drops everything else)<input name="fieldList" placeholder="_time, host, source, _raw"></label>',
+    '    <label class="lx-check"><input type="checkbox" name="gzip" checked> gzip-compress each file (.gz)</label>',
+    '    <label class="lx-check"><input type="checkbox" name="dropInternal" checked> Drop internal fields (_bkt, _cd, _si, ...) except _time and _raw</label>',
+    '  </fieldset>',
+    '  <div class="lx-actions">',
+    '    <button class="btn btn-primary lx-start-folder">Choose folder &amp; start</button>',
+    '    <button class="btn lx-start-dl">Start (download parts)</button>',
+    '    <button class="btn lx-stop" disabled>Pause</button>',
+    '  </div>',
+    '  <div class="lx-status" hidden>',
+    '    <div class="lx-bar"><div class="lx-bar-fill"></div></div>',
+    '    <div class="lx-stats"></div>',
+    '  </div>',
+    '  <pre class="lx-log" aria-live="polite"></pre>',
+    '</div>'
+  ].join('\n');
+
+  function splunkWebBase(loc) {
+    var p = loc.pathname;
+    var i = p.indexOf('/app/');
+    return i >= 0 ? p.slice(0, i) : '/en-US';
+  }
+
+  function mount(rootEl, opts) {
+    opts = opts || {};
+    var win = opts.window || window;
+    var doc = rootEl.ownerDocument;
+    rootEl.innerHTML = FORM_HTML;
+    var $ = function (sel) { return rootEl.querySelector(sel); };
+    var field = function (n) { return rootEl.querySelector('[name="' + n + '"]'); };
+    var logEl = $('.lx-log');
+    var statusEl = $('.lx-status');
+    var statsEl = $('.lx-stats');
+    var barEl = $('.lx-bar-fill');
+    var btnFolder = $('.lx-start-folder');
+    var btnDl = $('.lx-start-dl');
+    var btnStop = $('.lx-stop');
+    var resumeEl = $('.lx-resume');
+    var checkpoints = opts.checkpoints || localStorageCheckpoints(win.localStorage);
+    var hasFolderApi = typeof win.showDirectoryPicker === 'function' && win.isSecureContext !== false;
+    var hasGzip = typeof win.CompressionStream === 'function';
+    var controller = null;
+
+    var caps = [];
+    if (!hasFolderApi) caps.push('This browser cannot write to a folder directly, so each part is downloaded separately and held in memory until done. Keep parts small (e.g. 250MB) or use Chrome/Edge.');
+    if (!hasGzip) caps.push('This browser has no built-in gzip (CompressionStream), so compression is disabled.');
+    $('.lx-caps').textContent = caps.join(' ');
+    if (!hasFolderApi) { btnFolder.disabled = true; field('maxBytes').value = '250MB'; }
+    if (!hasGzip) { field('gzip').checked = false; field('gzip').disabled = true; }
+
+    rootEl.querySelectorAll('input[name="lx-mode"]').forEach(function (r) {
+      r.addEventListener('change', function () {
+        var sidMode = rootEl.querySelector('input[name="lx-mode"]:checked').value === 'sid';
+        $('.lx-mode-search').hidden = sidMode;
+        $('.lx-mode-sid').hidden = !sidMode;
+      });
+    });
+
+    function log(level, msg) {
+      var line = doc.createElement('div');
+      line.className = 'lx-log-' + level;
+      line.textContent = new Date().toLocaleTimeString() + '  ' + msg;
+      logEl.appendChild(line);
+      while (logEl.childNodes.length > 2000) logEl.removeChild(logEl.firstChild);
+      logEl.scrollTop = logEl.scrollHeight;
+    }
+
+    function onProgress(p) {
+      statusEl.hidden = false;
+      var frac = p.slices ? (p.slice + (p.sliceTotal ? (p.sliceRows || 0) / p.sliceTotal : 0)) / p.slices : 0;
+      if (p.phase === 'done') frac = 1;
+      barEl.style.width = (Math.min(1, frac) * 100).toFixed(1) + '%';
+      statsEl.textContent = [
+        'Slice ' + Math.min(p.slice + 1, p.slices) + ' / ' + p.slices + (p.phase ? ' (' + p.phase + (p.jobProgress !== undefined && p.phase === 'searching' ? ' ' + Math.round(p.jobProgress * 100) + '%' : '') + ')' : ''),
+        p.rows.toLocaleString() + ' rows',
+        formatBytes(p.bytes) + ' uncompressed',
+        p.parts + ' file(s)',
+        Math.round(p.rowsPerSec).toLocaleString() + ' rows/s'
+      ].join('  |  ');
+    }
+
+    function readConfig() {
+      var sidMode = rootEl.querySelector('input[name="lx-mode"]:checked').value === 'sid';
+      var cfg = {
+        app: field('app').value.trim() || 'search',
+        format: field('format').value,
+        gzip: field('gzip').checked,
+        dropInternal: field('dropInternal').checked,
+        maxBytes: parseSize(field('maxBytes').value),
+        maxRows: parseInt(field('maxRows').value, 10) || 0,
+        pageSize: parseInt(field('pageSize').value, 10) || 50000,
+        prefix: field('prefix').value.trim() || undefined,
+        fieldList: field('fieldList').value.split(',').map(function (s) { return s.trim(); }).filter(Boolean)
+      };
+      if (sidMode) {
+        cfg.sid = field('sid').value.trim();
+        if (!cfg.sid) throw new Error('Enter a search job ID');
+      } else {
+        cfg.search = field('search').value;
+        cfg.earliest = field('earliest').value.trim();
+        cfg.latest = field('latest').value.trim();
+        cfg.sliceSec = parseDuration(field('slice').value);
+        cfg.parallel = parseInt(field('parallel').value, 10) || 1;
+        cfg.maxCount = parseInt(field('maxCount').value, 10) || 0;
+        cfg.allFields = field('allFields').checked;
+      }
+      return cfg;
+    }
+
+    function setRunning(running) {
+      btnFolder.disabled = running || !hasFolderApi;
+      btnDl.disabled = running;
+      btnStop.disabled = !running;
+      rootEl.querySelectorAll('.lx-resume button').forEach(function (b) { b.disabled = running; });
+    }
+
+    function showResume() {
+      var cp = checkpoints.load();
+      if (!cp || !cp.config) { resumeEl.hidden = true; resumeEl.innerHTML = ''; return; }
+      resumeEl.hidden = false;
+      resumeEl.innerHTML = '';
+      var txt = doc.createElement('span');
+      var rows = cp.parts.reduce(function (a, p) { return a + p.rows; }, 0);
+      txt.textContent = 'An unfinished export "' + cp.config.prefix + '" can be resumed: ' + cp.parts.length + ' file(s), ' + rows.toLocaleString() + ' rows saved, at slice ' + (cp.resume.slice + 1) + ' of ' + cp.slices.length + '. Choose the same folder (or keep the parts you already downloaded). ';
+      resumeEl.appendChild(txt);
+      if (hasFolderApi) {
+        var b1 = doc.createElement('button');
+        b1.className = 'btn btn-primary';
+        b1.textContent = 'Resume into folder';
+        b1.addEventListener('click', function () { start('folder', cp); });
+        resumeEl.appendChild(b1);
+      }
+      var b2 = doc.createElement('button');
+      b2.className = 'btn';
+      b2.textContent = 'Resume (download parts)';
+      b2.addEventListener('click', function () { start('download', cp); });
+      resumeEl.appendChild(b2);
+      var b3 = doc.createElement('button');
+      b3.className = 'btn';
+      b3.textContent = 'Discard';
+      b3.addEventListener('click', function () { checkpoints.clear(); showResume(); });
+      resumeEl.appendChild(b3);
+    }
+
+    async function start(kind, resumeFrom) {
+      var cfg = null;
+      try {
+        if (!resumeFrom) {
+          cfg = readConfig();
+          if (cfg.gzip && !hasGzip) cfg.gzip = false;
+          if (checkpoints.load() && !win.confirm('Starting a new export discards the unfinished one. Continue?')) return;
+        } else if (resumeFrom.config.gzip && !hasGzip) {
+          throw new Error('This export used gzip, which this browser cannot do');
+        }
+        var sinkFactory;
+        if (kind === 'folder') {
+          var dir = await win.showDirectoryPicker({ id: 'large-export', mode: 'readwrite' });
+          sinkFactory = directorySinkFactory(dir);
+        } else {
+          sinkFactory = (opts.downloadSinkFactory || downloadSinkFactory)(doc);
+        }
+        var api = (opts.apiFactory || function (o) { return new SplunkWebApi(o); })({
+          base: opts.base || splunkWebBase(win.location),
+          app: (resumeFrom ? resumeFrom.config.app : cfg.app),
+          document: doc
+        });
+        controller = new AbortController();
+        setRunning(true);
+        logEl.textContent = '';
+        win.onbeforeunload = function () { return 'An export is running.'; };
+        var manifest = await runExport({
+          api: api, sinkFactory: sinkFactory, config: cfg, resumeFrom: resumeFrom,
+          checkpoints: checkpoints, signal: controller.signal, log: log, onProgress: onProgress
+        });
+        if (manifest.warnings.length) log('warn', manifest.warnings.length + ' warning(s); see the manifest file.');
+      } catch (e) {
+        if (isAbort(e) && !controller) log('warn', 'Cancelled.');
+        else if (isAbort(e)) log('warn', 'Paused. Everything up to the last completed file is saved; use Resume to continue.');
+        else { log('error', e.message || String(e)); if (checkpoints.load()) log('info', 'Progress saved; you can resume.'); }
+      } finally {
+        win.onbeforeunload = null;
+        controller = null;
+        setRunning(false);
+        showResume();
+      }
+    }
+
+    btnFolder.addEventListener('click', function () { start('folder'); });
+    btnDl.addEventListener('click', function () { start('download'); });
+    btnStop.addEventListener('click', function () { if (controller) controller.abort(); });
+    showResume();
+    return { start: start };
+  }
+
+  function autoMount() {
+    var tries = 0;
+    function attempt() {
+      var el = document.getElementById('lx-root');
+      if (el && !el.getAttribute('data-lx-mounted')) {
+        el.setAttribute('data-lx-mounted', '1');
+        mount(el);
+        return;
+      }
+      if (++tries < 300) setTimeout(attempt, 100);
+    }
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', attempt);
+    else attempt();
+  }
+
+  return {
+    VERSION: VERSION,
+    parseDuration: parseDuration,
+    parseSize: parseSize,
+    formatBytes: formatBytes,
+    normalizeSearch: normalizeSearch,
+    looksTransforming: looksTransforming,
+    planSlices: planSlices,
+    csvLine: csvLine,
+    PartManager: PartManager,
+    SplunkWebApi: SplunkWebApi,
+    runExport: runExport,
+    gzipSink: gzipSink,
+    directorySinkFactory: directorySinkFactory,
+    downloadSinkFactory: downloadSinkFactory,
+    memorySinkFactory: memorySinkFactory,
+    memoryCheckpoints: memoryCheckpoints,
+    localStorageCheckpoints: localStorageCheckpoints,
+    mount: mount,
+    autoMount: autoMount
+  };
+});
