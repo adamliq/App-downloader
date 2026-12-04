@@ -1,1 +1,102 @@
-# App-downloader
+# App-downloader: large result exports for Splunk (Cloud)
+
+Splunk Cloud makes it hard to export search results that run to gigabytes: the UI export truncates or times out, results per job are capped, and you can't reach the search head's filesystem. This repo has two tools that split the work into small, resumable pieces and write **split, gzip-compressed files**:
+
+| | `large_export/`: Splunk app | `tools/splunk_export.py`: CLI |
+|---|---|---|
+| Runs | In the browser, through Splunk Web | Anywhere with Python 3.9+ (`pip install .` → `splunk-export`) |
+| Needs | App installed; Chrome/Edge recommended | REST API (8089) access plus a token |
+| Fetch method | Job per time slice, paged `/results` | Streaming `/search/v2/jobs/export` per slice |
+| Splitting | By size and/or rows, one ordered file sequence | By size and/or rows, per slice |
+| Resume | Checkpoint per file (in browser storage) | Checkpoint per slice (`manifest.json`) |
+| Server-side code | **None** (dashboard, JS, CSS) | n/a |
+
+For a worked example of a large export (5 days at 23M events/day: settings, size and time estimates), see [docs/SIZING.md](docs/SIZING.md).
+
+See [docs/RESEARCH.md](docs/RESEARCH.md) for the problem analysis and the other methods considered (UI export, `outputcsv`/`dump`, SDKs, push-to-S3, DDSS, Ingest Actions/Edge Processor, DB Connect).
+
+## 1. The Splunk app (`large_export`)
+
+### Install
+```bash
+./tools/package_app.sh          # -> dist/large_export-1.3.0.spl (a built copy is committed in dist/)
+```
+- **Splunk Cloud**: Apps → Manage Apps → *Upload App* (private app). It goes through automated vetting. The app has no Python, no REST handlers, no inputs and no outbound connections, only a Simple XML dashboard with a JS/CSS file.
+- **Splunk Enterprise**: Apps → Install app from file, or untar into `$SPLUNK_HOME/etc/apps/`.
+
+### Use
+Open **Large Export** from the app menu.
+
+1. Enter the SPL, the time range and a **slice size**. Each slice runs as its own search job. Pick a size where a slice returns well under a few million rows (e.g. `15m` to `1h` for busy indexes).
+2. Pick the output: CSV or JSON Lines, gzip, split every *N* GB and/or *N* rows, an optional fixed field list.
+3. Click **Choose folder & start** (Chrome/Edge). Files stream straight to disk, so memory stays flat even for very large exports. In other browsers, **Start (download parts)** downloads each part as it completes (each part is held in memory first, so keep parts ≤ 250MB).
+4. **Pause** at any time. A **Resume** banner shows up on the page, even after a reload. It continues in the same folder; Edge may ask you to allow access again.
+
+**Edge notes.** The tab can be in the background, but must stay open. If Edge puts it to sleep anyway, add the Splunk site under Settings → System and performance → *Never put these sites to sleep*. Choose or create a normal folder: Edge refuses Downloads, Documents and Desktop themselves. On a managed computer where folder access is disabled by policy, the app says so and **Start (download parts)** still works. Only one tab per Splunk site can export at a time.
+
+Or switch to **Results of an existing job (SID)** to page out a job you already ran.
+
+Output: `prefix_part00001.csv.gz`, `prefix_part00002.csv.gz`, … plus `prefix_manifest.json` with row counts per file and any warnings.
+
+### What it does for you
+- **Adaptive slicing.** If a slice's job is truncated (hit `max_count` or the disk quota and got auto-finalized), it's split in half and re-run, down to 1-minute slices.
+- **Parallelism.** Up to *N* slice jobs are dispatched ahead while the current one downloads, and up to 3 result pages of the current job are requested at once. Files are still written in time order.
+- **Retries** with exponential backoff on 5xx and 429. A lost connection (Wi-Fi or VPN drop, the computer slept) is waited out for up to 10 minutes, and for as long as the browser reports it is offline, then the export carries on by itself.
+- **Session expiry.** If the Splunk login ends mid-export, the export stops with a message to sign in again and click Resume.
+- **Progress you can see from another tab.** The tab title shows the percentage and the outcome, the status line shows the time left, and a desktop notification (optional) appears when the export finishes or stops in the background.
+- **Memory guard.** For very wide rows, fewer result pages are downloaded at once.
+- **Clean-up.** Each slice's job is deleted as soon as it has been downloaded, which frees your disk quota. Jobs from the "existing SID" mode are never deleted.
+- **Schema safety.** A CSV file's header never changes. New fields start a new file. Internal fields (`_bkt`, `_cd`, `_si`, …) are dropped by default.
+- **Background worker.** The export runs off the page's main thread, so the page stays responsive and a background tab is throttled less. While it runs, the app holds a lock that marks the tab as busy and a wake lock that stops the computer idling to sleep while the tab is visible.
+- **Warnings** when the SPL looks transforming (`stats`, `sort`, `dedup`, …), because time slicing would compute those per slice.
+
+Searches run as the logged-in user, so normal role permissions and quotas apply.
+
+## 2. The CLI: `splunk-export` (`tools/splunk_export.py`)
+
+For anyone with REST API access (port 8089). It's faster than the app (each slice is streamed by its own worker process) and has no browser in the loop. Python 3.9+ standard library only. Run the file directly or `pip install .` for the `splunk-export` command. Full guide: [docs/CLI.md](docs/CLI.md).
+
+```bash
+export SPLUNK_URL=https://<stack>.splunkcloud.com:8089 SPLUNK_TOKEN=...
+splunk-export estimate --search 'index=web' --earliest -5d@d --latest @d --slice 15m   # pilot + extrapolate
+splunk-export export   --search 'index=web' --earliest -5d@d --latest @d --slice 15m \
+                       --parallel 4 --format csv --split-size 1GB --out ./web_export
+splunk-export verify ./web_export                                                       # SHA-256 + sizes (+ --rows)
+```
+- **Resume** after Ctrl-C, a crash or failed slices: run the same command again.
+- `--sid <id>` exports an existing job; `--dry-run` lists the slices; `--fields a,b,c`, `--format jsonl`, `--no-gzip`, `--gzip-level 1-9`, `--split-rows N`.
+- Exit codes: `0` complete, `1` verify found problems, `2` some slices failed, `130` interrupted.
+
+## Tests
+
+The tests run both tools against `tests/mock_splunkd.py`, a small fake of the splunkd REST and Splunk Web proxy endpoints (including CSRF checks, `maxresultrows` paging, auto-finalized jobs, dropped streams and 503s).
+
+```bash
+python3 -m unittest tests.test_cli -v      # CLI: splitting, gzip, hashes, retry, resume
+node --test tests/test_engine.mjs          # app engine: slicing, adaptive split, pause/resume
+node tests/e2e_browser.mjs                 # real dashboard UI in Chromium (needs Playwright)
+```
+
+Stress tests (fault injection, pause storms, schema extremes, adaptive splitting, GB-scale volume with memory sampling) are in `tests/stress/`. Results are in [docs/STRESS_TEST.md](docs/STRESS_TEST.md).
+
+```bash
+python3 tests/stress/stress_cli.py                          # CLI: faults, Ctrl-C, kill -9, verify, estimate
+python3 tests/stress/stress_cli.py scale                    # CLI: 115M rows
+node tests/stress/stress_engine.mjs                         # 14 scenarios, every row validated; SEED=n varies fault timing
+node tests/stress/volume_browser.mjs 2000000 jsonl 1        # rows, format, gzip
+python3 tests/bench/bench_cli.py                            # client-only throughput, no server
+node tests/bench/bench_engine.mjs
+```
+
+### Splunk Cloud vetting
+
+The package passes Splunk AppInspect 4.4.0 with no errors, failures or warnings, both with the default checks and with the `cloud`, `private_app`, `private_victoria`, `private_classic` and `future` tags:
+
+```bash
+pip install splunk-appinspect
+splunk-appinspect inspect dist/large_export-1.3.0.spl --mode precert --included-tags cloud --included-tags private_app
+```
+
+This is the same static check Splunk Cloud runs when you upload a private app. It is not a substitute for installing it on your stack.
+
+None of this has been run against a real Splunk instance yet. Before relying on it, do a small export against your stack and compare the row counts with `| stats count` over the same range.

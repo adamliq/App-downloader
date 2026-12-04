@@ -1,0 +1,179 @@
+# Stress test: Large Export app
+
+What was tested, what broke, what was fixed. Everything ran against `tests/mock_splunkd.py`, a fake splunkd that also emulates Splunk Web's REST proxy, **not a real Splunk stack**. The browser tests drive the real dashboard JavaScript in headless Chromium.
+
+## How to run
+
+```bash
+node tests/stress/stress_engine.mjs            # 14 scenarios; SEED=n to vary fault timing
+node tests/stress/volume_browser.mjs 5000000 jsonl 1   # rows, csv|jsonl, gzip 1|0
+```
+
+`stress_engine.mjs` runs the app's export engine, writing to real disk through a sink that behaves like Chrome's File System Access API: writes go to a `.crswap` file that only becomes the real file on `close()`. It then has `tests/stress/validate.py` check **every row against the generator**: each expected event exactly once, every field value byte-identical, nothing extra, manifest counts and sizes correct, no orphaned swap files.
+
+## Results
+
+### Fault injection and edge cases: 14 scenarios × 5 seeds, 70/70 pass (re-run after the optimisation pass)
+
+| Scenario | What it throws at the app | Result |
+|---|---|---|
+| chaos-csv / chaos-jsonl | 21,600 rows of hostile values (emoji, RTL, CR/LF, quotes, commas, leading spaces, `=cmd` formulas); 8% 503/429, 4% dropped connections, 1% jobs vanish mid-download, slow jobs, 4 parallel | Exact. 13–31 errors and 7–13 resets injected per run, all absorbed by retries. |
+| vanishing-jobs | 5% of result requests find the job deleted (TTL expiry / admin / search head restart) | Exact. Recovered in-run with no user action, and a warning recorded. |
+| crash-storm | 8 hard crashes (writes hang forever, nothing is closed or cleaned up), resumed from the last checkpoint each time | Exact, no duplicates. |
+| stalled-disk | 4 disk writes that never return | Each one fails after the watchdog timeout, resume is exact. |
+| pause-storm | 16–23 random pauses; 40% of the time the jobs expire while paused | Exact. |
+| wide-drift (CSV, JSONL) | 300 extra fields per event + 40 rotating field names | Exact. |
+| huge-values | 1 MB field every 300th event, 2 KB padding on all, 4 MB split size | Exact. No file over the limit unless a single row is bigger. |
+| deep-split-exact | Server caps every job at 50 results; a 1 h slice at 1 event/s must split ~7 levels deep | Exact (255 jobs). |
+| deep-split-floor | Same cap, but even the 60 s minimum slice has 60 results | Rows are lost (unavoidable), with **32 truncation warnings** in the log and manifest. |
+| burst | 5,000 events in one second, job cap 1,000 | Lost rows are unavoidable and **flagged with a warning**. |
+| gaps | Every other hour has no data; 15-minute slices | Exact. |
+| long-range-checkpoint | 1 year in 1-minute slices (525,600 slices) | Checkpoint stays about 750 characters (was 23M). |
+
+### Volume and memory: real dashboard UI, headless Chromium, File System Access API
+
+| Run | Data | Time | Throughput | JS heap | Live heap after GC | Verified |
+|---|---|---|---|---|---|---|
+| 2M rows JSONL, gzip | 1.08 GB → 35 MB on disk | 34 s | 58k rows/s, 32 MB/s | 40–62 MB | n/a | 2,000,000 exact |
+| 5M rows CSV, gzip | 2.43 GB → 82 MB | 79 s | 63k rows/s | 29–80 MB | n/a | 5,000,000 exact |
+| 2M rows CSV, **no gzip** | 994 MB written to disk | 32 s | 62k rows/s | 27–68 MB | n/a | 2,000,000 exact |
+| 5M rows JSONL, gzip (final code) | 2.7 GB → 88 MB | 84 s | 60k rows/s | 21–96 MB | **31 MB → 27 MB** (first vs last quarter), max 36 MB | 5,000,000 exact |
+
+Memory does not grow with export size: the live heap after garbage collection is flat (no leak), and peaks are short-lived page buffers (one 50,000-row results page). These four runs predate the optimisation pass (see below) and were limited by the single-process Python mock, which generates about 30 MB/s of JSON. Against real Splunk, expect search time and network to dominate instead.
+
+## Scale test: 5 days at 23M events/day
+
+114,912,000 events (5 days × 266 events/s) through the real dashboard in headless Chromium. Settings: 15-minute slices, 2 parallel jobs, gzipped CSV split at 1 GB. Every job was capped at 300,000 results (finalized), to imitate a role's search disk quota. **Pause** was pressed halfway, then **Resume into folder** from the banner, as a user would.
+
+| | |
+|---|---|
+| Rows exported | **114,912,000**, verified in the browser: 0 missing, 0 duplicated |
+| Slices / search jobs | 480 slices (5 × 96), 0 truncated, 0 warnings |
+| Data | **40.0 GB** uncompressed CSV in **41 files** |
+| Time | **18.0 min** including the pause, ~106,600 rows/s (before the optimisation pass: 29.2 min, 65,600 rows/s) |
+| Pause / resume | Paused at 57.5M rows; the banner offered resume with 21 files saved; resumed into the remembered folder and finished exactly |
+| Browser memory | Export worker: live heap after GC 61 MB in the first quarter, 67 MB in the last (max 109 MB), peak 247 MB. Page heap 2 MB. Renderer RSS 448 MB in the first quarter, 450 MB in the last. |
+
+Memory stayed flat for the whole 40 GB. It is higher than before the optimisation pass (28 MB live, 123 MB peak) because up to three result pages are now held at once. This is the latest run, with the export in a background worker (see the Edge section below). A 1-hour pilot with 1-hour slices showed the other path: those slices (~958k events) hit the 300k cap and were split automatically to 15 minutes. That works, but it re-runs searches, so 15m is the recommended starting slice for this volume (see [SIZING.md](SIZING.md)).
+
+Reproduce:
+
+```bash
+DENSITY=266 PAD=250 SLICE=15m JOB_CAP=300000 PAUSE_AT=0.5 SPLIT=1GB \
+  node tests/stress/volume_browser.mjs 114912000 csv 1
+```
+
+## Problems found and fixed
+
+1. **Long time ranges crashed the export.** The checkpoint stored the full slice list. A year in 1-minute slices made a 23M-character checkpoint, above the browser's localStorage quota (about 5M), so the first save threw. *Fix:* slices are generated lazily from a time grid, keeping only a small window plus split halves. The checkpoint is now constant-size (under 6K characters in every scenario), and file entries are stored compactly as `[rows, bytes]`. A failed checkpoint save now gives a warning instead of killing the export.
+2. **A vanished search job stopped the export.** A 404 from `/results` mid-slice (job TTL expired, deleted by an admin, search head restarted) failed the run and needed a manual Resume. *Fix:* the slice is re-dispatched automatically and continues from the same row (up to 3 times per slice), with a warning.
+3. **Jobs dispatched ahead were left running after an error or pause.** Their deletion was fire-and-forget. *Fix:* deletion is awaited (bounded to 5 s) before the error surfaces. **Discard** and starting a new export now also delete the job that was kept alive for resuming.
+4. **A stalled disk write hung the app forever**, still showing "searching", with no error. Found during the uncompressed volume run (see the note below). *Fix:* a 2-minute watchdog on every write and file close. A stall becomes a clear error, and the progress already saved stays resumable.
+5. **A failure before the first file was saved couldn't be resumed.** *Fix:* a checkpoint is saved as soon as the export is planned.
+
+Note on #4: the stall itself came from the test setup. Playwright's default browser context is incognito-like, which keeps the origin-private file system in memory, and it stopped accepting writes at about 860 MB. With a normal on-disk profile (now used by the volume test) the same export finishes. Real folders chosen with the folder picker are on disk, but a stalled network drive or a full disk could cause the same symptom, which is why the watchdog was added.
+
+## Not covered / limits
+
+- **Real Splunk behaviour**: queueing at the concurrent-search quota, real `isFinalized` semantics, Splunk Web proxy limits and SHC load-balancer stickiness all need a test on an actual stack.
+- **Download (fallback) mode** holds each file in memory until it's complete, so keep the split size at 250 MB or less in browsers without the File System Access API. Not stress-tested beyond the end-to-end test.
+- **Unsplittable dense data** (more events in one second than the job can hold) can't be exported completely by time slicing. The app warns and records it in the manifest. Raising `max_count` (if the cap is ours, not Splunk's) or narrowing the search is the fix.
+- Re-running a slice after its job vanished skips the rows already written. That's exact only if the search returns rows in a stable order. Raw event searches do in practice. Add `| sort 0 _time` for strict guarantees.
+
+## Command-line exporter
+
+`tests/stress/stress_cli.py` runs `tools/splunk_export.py` as a real subprocess (with its worker processes) against the mock splunkd, also in its own process, so signals and kills behave like the real thing. Every exported row is checked against the generator.
+
+| Scenario | What it throws at the CLI | Result |
+|---|---|---|
+| chaos | 144 slices; 503/429, connection resets, and streams cut part-way (52 faults); hostile values | Exact |
+| stalls | 15% of streams stop sending but keep the connection open | Detected by `--timeout`, retried, exact |
+| ctrl-c | SIGINT to the process group 3 times, then the same command again | Exit 130 each time, resume exact, `verify --rows` OK |
+| kill-9 | SIGKILL to the **main process only**, 3 times | 0 orphaned workers (they exit when the parent dies), resume exact, `verify --rows` OK |
+| schema | 300 extra fields, 40 rotating field names, 1 MB values; CSV and JSONL | Exact |
+| sid | `--sid` on a job that is still running, paged at 1,000 rows | Waits for it, exports exactly, leaves the job alone |
+| verify | Flipped byte, deleted file, stray leftover file | All three reported, exit 1; a good export passes |
+| estimate | 1 h pilot extrapolated to 12 h vs. the real 12 h export | Rows, size and file count exact (uniform data) |
+
+**Scale: 5 days at 23M events/day.** 114,912,000 events, `--slice 15m --parallel 4`, gzipped CSV, mock forking one process per request:
+
+| | |
+|---|---|
+| Time | **6 min 53 s**, ~278,300 rows/s (before the optimisation pass: 9 min 6 s, 210,500 rows/s) |
+| Output | 40.0 GB uncompressed → 395 MB on disk (mock data is very compressible), 480 files |
+| Check | `verify` OK; every one of the 114,912,000 rows present exactly once |
+
+### Found and fixed
+
+1. **Parallelism did not help.** With threads, `--parallel 4` was no faster than `--parallel 1` (~87k rows/s), because JSON parsing and CSV writing are CPU-bound and Python threads share one interpreter lock. *Fix:* each slice runs in its own worker process: 89k → 173k → 210k rows/s at 1 → 2 → 4 workers on a 4-core machine.
+2. **Workers could outlive a killed main process** and race a resumed run on the same files. *Fix:* workers exit within a second when their parent disappears. Verified with `kill -9`.
+3. **`--sid` would silently export 0 rows from real Splunk.** A helper forced `output_mode=json`, overriding the `json_rows` the paging code asked for, and an empty page ended the export "successfully". *Fix:* the requested format is kept, and an unexpected format or an early empty page is now an error.
+4. **`estimate` undercounted files**: it ignored that every slice writes its own files. Fixed: it predicted 24 against an actual 24.
+
+## Optimisation pass
+
+Both tools were profiled with client-only benchmarks (`tests/bench/`, no server in the loop) on more realistic data: ~350-byte events with a random 96-character token each, so gzip gets about 14× instead of the 100× of the plain mock data. Then every suite above was re-run.
+
+### What changed
+
+| Tool | Change | Effect |
+|---|---|---|
+| CLI | CSV/JSON row formatting rewritten: no `csv` module or per-cell function calls, one set comparison per row for the schema check, rows handed to gzip in 256 KB batches | Writer 1.8× faster |
+| CLI | New `--gzip-level` (default still 6) | Level 1: about 15% faster, files about 15% larger |
+| App | Rows are buffered as text and encoded once per 4 MB, instead of one `TextEncoder` call and one array per row | Writer 1.6–1.9× faster uncompressed, 1.1–1.3× with gzip (the browser's gzip is now the larger share) |
+| App | Up to 3 result pages of a job are requested at once and written in order (new **Requests in flight** setting). Adapts if the server returns smaller pages than asked for. | Download no longer waits on one request at a time |
+
+### Measured
+
+| | Before | After |
+|---|---|---|
+| CLI, one worker, client only: CSV | 101,600 rows/s | 185,700 rows/s |
+| CLI, one worker, client only: CSV + gzip | 83,000 rows/s | 145,200 rows/s |
+| CLI, one worker, client only: JSONL + gzip | 105,000 rows/s | 123,000 rows/s |
+| CLI, 115M rows, 4 workers, forking mock | 9 min 6 s (210k rows/s) | **6 min 53 s (278k rows/s)** |
+| App, 9.6M rows CSV + gzip in Chromium, forking mock, realistic data | 157 s (61k rows/s) | **102 s (94k rows/s)** |
+| App, 115M rows with pause/resume | 29.2 min (66k rows/s) | **18.8 min (102k rows/s)**; 18.0 min with the worker |
+
+The app's 115M "before" run used the single-process mock, so part of that gain is the test server. The 9.6M row is the like-for-like comparison (same mock, same data): +54%.
+
+The cost in the app is memory: the live heap went from about 28 MB to about 75 MB and the peak from 123 MB to 265 MB, because pages wait in memory to be written in order. It does not grow with export size. Set **Requests in flight** to 1 to get the old behaviour.
+
+These numbers say how fast the tools are when the server is not the limit. Against real Splunk, search time and the network will usually decide the total.
+
+### Found while re-testing
+
+- The `vanishing-jobs` scenario could pass or fail on luck: with a 5% fault rate, about one seed in twenty injected no fault at all, and the scenario then failed for lack of a warning. The mock now always injects the first one.
+- No correctness problems in either tool: 70/70 engine scenarios, 8/8 CLI scenarios, both 115M runs exact.
+
+## Edge (Chromium) changes
+
+Made for long exports in Microsoft Edge. Tested in headless Chromium, the engine Edge is built on, **not in Edge itself**.
+
+| Change | Why | How it was checked |
+|---|---|---|
+| The export runs in a background worker. The page falls back to running it itself if a worker cannot start. | The page stays responsive; a worker is throttled less than a background tab. | End-to-end test asserts the worker is used in folder and download mode. 9.6M and 115M-row runs exact, with pause and resume. |
+| A Web Lock is held while exporting. | Marks the tab as busy, which Chromium's tab freezing respects, and stops a second tab from running an export on the same checkpoint. | End-to-end test: a second tab is refused, before it can touch the running export's checkpoint or jobs. |
+| A screen wake lock is held while the tab is visible. | Stops the computer idling to sleep mid-export. | Not checked automatically (headless has no screen). |
+| The folder is remembered, so Resume does not ask for it again. | Fewer steps, and no chance of resuming into the wrong folder. | End-to-end test: pause, reload, resume with the folder picker disabled; every row present. |
+| A test file is written and removed before the export starts. | A read-only or blocked folder fails at once instead of part-way through. | End-to-end and volume runs leave no test file behind. |
+| Clear message when the browser refuses folder access. | Managed Edge can disable it by policy; Downloads, Documents and Desktop themselves are refused. | End-to-end test with a picker that throws `SecurityError`. |
+
+115M-row run with these changes: 18.0 min, 106,600 rows/s, every row verified; worker memory flat (table above).
+
+Not verified: that Edge's sleeping tabs feature leaves the tab alone. The lock and the worker are what Chromium documents as keeping a tab active, but only a run in Edge with the tab in the background for an hour or more will show it. The on-page hint tells users how to exempt the site. Also unverified: whether a real Splunk Web page allows the worker to start (if not, the app runs on the page as before and says so in the log).
+
+### Second Edge pass (app 1.3.0)
+
+Measured first: with gzip switched off the 9.6M-row browser run is only about 10% faster (107k vs 96k rows/s), so the browser side is not limited by compression and moving it to its own thread was not worth the added risk. The work went into surviving a long unattended run instead.
+
+| Change | How it was checked |
+|---|---|
+| A lost connection is waited out (up to 10 minutes of failed requests; unlimited while the browser reports it is offline) instead of failing after about 15 seconds. | Browser test cuts the network for 6 s mid-export: the export finishes by itself, exact. Unit test for the time window and the offline wait. |
+| HTTP 401 stops the export with "sign in again, then Resume" and is not retried. | Unit test. |
+| Tab title shows the percentage, then Done / Paused / Stopped. Status line shows the time left. | Browser test checks the title during and after a run. |
+| Optional desktop notification when the export ends while the tab is hidden. | Not checked automatically (headless Chromium denies notifications). |
+| A warning in the log if the export was suspended for more than a minute (tab put to sleep, computer slept). | Not checked automatically. |
+| Fewer result pages in flight when rows are large (400 MB budget). | Unit test with 2 KB rows. |
+| The browser is asked to keep the checkpoint and remembered folder under storage pressure. | Not checked automatically. |
+
+AppInspect 4.4.0: 0 errors, 0 failures, 0 warnings (it had 2 warnings before: `app.conf` lacked an `[id]` stanza).

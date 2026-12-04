@@ -1,0 +1,7 @@
+dist/*
+!dist/*.spl
+__pycache__/
+*.pyc
+node_modules/
+build/
+*.egg-info/
