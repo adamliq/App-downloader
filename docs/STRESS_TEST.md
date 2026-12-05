@@ -244,6 +244,14 @@ Also found: time-zone conversion rebuilt a formatter on every call, which made t
 Reproduce: `node tests/stress/limits_time.mjs`, `LIMITS=1 node tests/stress/stress_engine.mjs` (about 20 minutes), and
 `DENSITY=266 PAD=250 SLICE=15m JOB_CAP=300000 PAUSE_AT=0.5 SPLIT=1GB node tests/stress/volume_browser.mjs 229824000 csv 1`.
 
+## Stress iterations (app 1.7.0)
+
+Five iterations of new fault scenarios, each followed by fixes: bad answers with status 200, the concurrent
+search limit, failed and vanishing jobs, `Retry-After`, load balancer outages, a full disk, and the cost of the
+resume checkpoint. What was found and fixed is listed in [FIXES.md](../FIXES.md). The engine stress suite now
+has 22 scenarios (all pass on 5 seeds). With the checkpoint stored in blocks, 80,000 files take 19.5 s instead
+of 575 s.
+
 ### Not implemented, on purpose
 
 - **Requesting CSV from Splunk and streaming it to disk.** Splitting files, dropping internal fields and keeping headers stable all depend on the exact CSV Splunk returns (multivalue columns, quoting), which the mock would only imitate. The browser is also not the limit in these tests. This needs a real stack first.

@@ -34,7 +34,7 @@
 })(typeof self !== 'undefined' ? self : this, function () {
   'use strict';
 
-  var VERSION = '1.6.1';
+  var VERSION = '1.7.0';
   var CHECKPOINT_VERSION = 2;
   var CHECKPOINT_KEY = 'large_export:checkpoint:v2';
   var INTERNAL_KEEP = { _time: true, _raw: true };
@@ -268,6 +268,7 @@
   }
 
   var NETWORK_PATIENCE_MS = 10 * 60 * 1000;
+  var BUSY_PATIENCE_MS = 30 * 60 * 1000;
   var offlineWaiters = 0;
 
   function isOffline() {
@@ -289,12 +290,23 @@
     var delay = base;
     var statusFailures = 0;
     var networkSince = 0;
+    var busySince = 0, busyLogged = false;
+    var busyPatience = opts.busyPatienceMs === undefined ? BUSY_PATIENCE_MS : opts.busyPatienceMs;
     for (;;) {
       try {
         return await fn();
       } catch (e) {
         if (isAbort(e) || e.retryable === false) throw e;
-        if (e.status) {
+        if (e.busy) {
+          // Splunk refused the search because too many are running. That clears
+          // by itself, so wait (up to busyPatienceMs) instead of failing.
+          var nowB = Date.now();
+          if (!busySince) busySince = nowB;
+          if (nowB - busySince >= busyPatience) throw e;
+          if (opts.log && !busyLogged) opts.log('warn', 'Splunk is at its concurrent search limit (' + e.message.slice(0, 160) + '). Waiting for a free search slot; the export continues by itself.');
+          busyLogged = true;
+          delay = Math.min(Math.max(delay, base * 5), 30000);
+        } else if (e.status && !e.outage) {
           if (++statusFailures >= tries) throw e;
           if (opts.log) opts.log('warn', 'Request failed (' + e.message + '), retrying in ' + Math.round(delay / 1000) + 's (attempt ' + (statusFailures + 1) + '/' + tries + ')');
         } else {
@@ -312,9 +324,10 @@
           var now = Date.now();
           if (!networkSince) networkSince = now;
           if (now - networkSince >= patience) throw e;
-          if (opts.log) opts.log('warn', 'Request failed (' + e.message + '), retrying in ' + Math.round(delay / 1000) + 's (giving up after ' + Math.round(patience / 60000) + ' min without a connection)');
+          if (opts.log) opts.log('warn', 'Request failed (' + e.message + '), retrying in ' + Math.round(delay / 1000) + 's (giving up after ' + Math.round(patience / 60000) + ' min without ' + (e.outage ? 'an answer from Splunk' : 'a connection') + ')');
         }
-        await sleep(delay, opts.signal);
+        // The server may say how long to stay away (Retry-After).
+        await sleep(e.retryAfterMs ? Math.max(delay, e.retryAfterMs) : delay, opts.signal);
         delay = Math.min(delay * 2, 30000);
       }
     }
@@ -721,6 +734,8 @@
       init.body = body.toString();
     }
     var resp;
+    // After a Retry-After answer, every request of this export stays away, not only the one that was refused.
+    if (this.pausedUntil && Date.now() < this.pausedUntil) await sleep(this.pausedUntil - Date.now(), signal);
     try {
       resp = await this.fetch(this._url(path, query), init);
     } catch (e) {
@@ -752,12 +767,34 @@
       throw empty;
     }
     var data = null;
-    try { data = text ? JSON.parse(text) : null; } catch (ignore) { /* non-JSON */ }
+    var badJson = false;
+    try { data = text ? JSON.parse(text) : null; } catch (ignore) { badJson = true; }
+    if (resp.ok && badJson) {
+      // A 200 that is not JSON: a sign-in page (single sign-on session ended), a
+      // proxy error page, or a cut-off answer. Never treat it as "no data".
+      var html = /^\s*</.test(text);
+      var bad = new Error(html
+        ? 'Splunk answered with a web page instead of data (' + method + ' ' + path + '). If this keeps happening your sign-in has probably ended: sign in to Splunk again in another tab, then click Resume.'
+        : 'Splunk sent an incomplete answer (' + method + ' ' + path + ').');
+      bad.status = resp.status;
+      bad.retryable = true;
+      throw bad;
+    }
     if (!resp.ok) {
-      var msg = data && data.messages && data.messages.length ? data.messages.map(function (m) { return m.text; }).join('; ') : (text || '').slice(0, 300);
+      var msg = data && data.messages && data.messages.length ? data.messages.map(function (m) { return m.text; }).join('; ')
+        : (text || '').replace(/<(script|style)[^>]*>[^]*?<\/\1>/gi, ' ').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 300);
       var err = new Error('HTTP ' + resp.status + ' ' + method + ' ' + path + ': ' + msg);
       err.status = resp.status;
       err.retryable = resp.status >= 500 || resp.status === 429;
+      // 502/503/504 without a Splunk message come from the load balancer while Splunk
+      // restarts or is unreachable: waited out like a lost connection.
+      if ((resp.status === 502 || resp.status === 503 || resp.status === 504) && !(data && data.messages)) err.outage = true;
+      if (err.retryable && /maximum number of concurrent|concurrency_limit|concurrent (historical|real-time)? ?search/i.test(msg)) err.busy = true;
+      var ra = resp.headers && resp.headers.get && resp.headers.get('Retry-After');
+      if (ra && /^\d+$/.test(String(ra).trim())) {
+        err.retryAfterMs = Math.min(parseInt(ra, 10) * 1000, 5 * 60 * 1000);
+        this.pausedUntil = Math.max(this.pausedUntil || 0, Date.now() + err.retryAfterMs);
+      }
       if (resp.status === 401) {
         err.message = 'Your Splunk session has ended (HTTP 401). Sign in to Splunk again in another tab, then click Resume here. Everything up to the last completed file is saved.';
         err.sessionEnded = true;
@@ -814,7 +851,10 @@
       var c = await retry(this.getJob.bind(this, sid, signal), { signal: signal, log: log, baseDelay: this.retryDelayMs, networkPatienceMs: this.networkPatienceMs });
       if (c.isFailed || c.dispatchState === 'FAILED') {
         var msgs = (c.messages && (c.messages.fatal || c.messages.error)) || [];
-        throw new Error('Search job ' + sid + ' failed: ' + (Array.isArray(msgs) ? msgs.join('; ') : String(msgs)));
+        var jf = new Error('Search job ' + sid + ' failed: ' + (Array.isArray(msgs) ? msgs.join('; ') : String(msgs)));
+        jf.jobFailed = true;
+        jf.retryable = false;
+        throw jf;
       }
       if (c.isDone || c.dispatchState === 'DONE') return c;
       if (onTick) onTick(c);
@@ -876,11 +916,62 @@
   // Checkpoint stores
   // ------------------------------------------------------------------
 
+  /**
+   * The resume checkpoint in localStorage. The list of finished files grows
+   * with the export, so it is stored in blocks of PART_BLOCK files under their
+   * own keys and only the block that changed is rewritten: saving stays cheap
+   * however many files there are. The head key is written last, so a save
+   * that is cut short leaves the previous checkpoint readable.
+   */
+  var PART_BLOCK = 500;
   function localStorageCheckpoints(storage) {
+    var written = [];   // number of parts last written to each block
+    var writtenId = null;
+    function blockKey(i) { return CHECKPOINT_KEY + ':parts:' + i; }
+    function removeBlocks(from) {
+      var doomed = [];
+      for (var i = 0; i < storage.length; i++) {
+        var k = storage.key(i);
+        if (k && k.indexOf(CHECKPOINT_KEY + ':parts:') === 0 && parseInt(k.slice(CHECKPOINT_KEY.length + 7), 10) >= from) doomed.push(k);
+      }
+      doomed.forEach(function (k) { storage.removeItem(k); });
+    }
     return {
-      load: function () { try { return JSON.parse(storage.getItem(CHECKPOINT_KEY)); } catch (e) { return null; } },
-      save: function (s) { storage.setItem(CHECKPOINT_KEY, JSON.stringify(s)); },
-      clear: function () { storage.removeItem(CHECKPOINT_KEY); }
+      load: function () {
+        try {
+          var head = JSON.parse(storage.getItem(CHECKPOINT_KEY));
+          if (!head || head.partBlocks === undefined) return head;
+          var parts = [];
+          for (var i = 0; i < head.partBlocks; i++) parts = parts.concat(JSON.parse(storage.getItem(blockKey(i))));
+          if (parts.length < head.partCount) return null;
+          head.parts = parts.slice(0, head.partCount);
+          delete head.partBlocks;
+          delete head.partCount;
+          return head;
+        } catch (e) { return null; }
+      },
+      save: function (s) {
+        var parts = s.parts || [];
+        var id = (s.exportId || '') + '|' + (s.startedAt || '');
+        // Another export, or a new page load: rewrite every block once (the old ones stay readable until the head is replaced).
+        var fresh = id !== writtenId;
+        if (fresh) { written = []; writtenId = id; }
+        var blocks = Math.ceil(parts.length / PART_BLOCK);
+        for (var i = 0; i < blocks; i++) {
+          var n = Math.min(PART_BLOCK, parts.length - i * PART_BLOCK);
+          if (written[i] === n && i < blocks - 1) continue;
+          if (written[i] === n && n === PART_BLOCK) continue;
+          storage.setItem(blockKey(i), JSON.stringify(parts.slice(i * PART_BLOCK, i * PART_BLOCK + n)));
+          written[i] = n;
+        }
+        var head = {};
+        Object.keys(s).forEach(function (k) { if (k !== 'parts') head[k] = s[k]; });
+        head.partBlocks = blocks;
+        head.partCount = parts.length;
+        storage.setItem(CHECKPOINT_KEY, JSON.stringify(head));
+        if (fresh || written.length > blocks) { written.length = blocks; removeBlocks(blocks); }
+      },
+      clear: function () { storage.removeItem(CHECKPOINT_KEY); removeBlocks(0); written = []; writtenId = null; }
     };
   }
 
@@ -1199,6 +1290,7 @@
     }
 
     function saveCheckpoint() {
+      if (checkpointBroken) return;   // storage is full: trying again for every file only costs time
       try {
         checkpoints.save(state);
       } catch (e) {
@@ -1264,6 +1356,21 @@
     }
 
     async function dispatchSlice(slice) {
+      // A job that ends FAILED (search process died, search head restarted) is run again.
+      for (var attempt = 1; ; attempt++) {
+        try {
+          return await dispatchSliceOnce(slice);
+        } catch (e) {
+          // 404 while waiting: the job is gone (search head restarted, job deleted).
+          var gone = e.status === 404 && e.whileWaiting;
+          if (!(e.jobFailed || gone) || attempt >= 5) throw e;
+          log('warn', (gone ? 'The search job disappeared before it finished (' + e.message + ').' : e.message) + ' Running the slice again (attempt ' + (attempt + 1) + ' of 5).');
+          await sleep(ctx.retryDelayMs === undefined ? 2000 : ctx.retryDelayMs, signal);
+        }
+      }
+    }
+
+    async function dispatchSliceOnce(slice) {
       var sid = await retry(function () {
         return api.dispatch({ search: eventSearch, earliest: slice.earliest, latest: slice.latest, maxCount: cfg2.maxCount, allFields: cfg2.allFields, ttl: cfg2.ttl, searchMode: cfg2.searchMode, custom: custom }, signal);
       }, rOpts);
@@ -1273,7 +1380,8 @@
         }, signal, log);
         return { sid: sid, job: job, owned: true, reused: false };
       } catch (e) {
-        api.deleteJob(sid).catch(function () {});
+        if (e.status === 404) e.whileWaiting = true;
+        else api.deleteJob(sid).catch(function () {});
         throw e;
       }
     }
@@ -1465,6 +1573,10 @@
       }
       await pm.close(cursor);
     } catch (err) {
+      // A full disk (or the browser's storage limit) surfaces as a bare QuotaExceededError.
+      if (err && !isAbort(err) && (err.name === 'QuotaExceededError' || /exceed its storage quota|no space left|disk is full|not enough space/i.test(err.message || ''))) {
+        err.message = 'The disk is full, or the browser\'s storage limit was reached (' + err.message + '). Free some space or choose another drive, then click Resume: the files already saved are kept.';
+      }
       // Delete the jobs dispatched ahead (the current one is kept so a resume can reuse it).
       var pending = [];
       inflight.forEach(function (p) {
@@ -1751,7 +1863,7 @@
         else if (m.type === 'file') h.onFile(m.name, m.blob);
         else if (m.type === 'checkpoint') {
           try {
-            if (m.state) h.checkpoints.save(m.state); else h.checkpoints.clear();
+            if (!m.state) h.checkpoints.clear(); else if (!checkpointBroken) h.checkpoints.save(m.state);
           } catch (e) {
             if (!checkpointBroken) h.log('warn', 'Could not save the resume checkpoint (' + e.message + '). The export continues, but cannot be resumed if interrupted.');
             checkpointBroken = true;

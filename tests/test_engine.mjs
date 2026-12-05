@@ -604,3 +604,86 @@ test('a results page too large to read is fetched again in smaller pieces', asyn
   });
   await assert.rejects(api2.fetchPage('sid2', 0, 8, null), (e) => /One event is too large/.test(e.message) && e.retryable === false);
 });
+
+test('the checkpoint is stored in blocks: round trip, cheap saves, interrupted save, clear', () => {
+  const m = new Map();
+  let writes = [];
+  const storage = {
+    get length() { return m.size; }, key: (i) => [...m.keys()][i] ?? null,
+    getItem: (k) => (m.has(k) ? m.get(k) : null),
+    setItem: (k, v) => { if (storage.failOn && storage.failOn(k)) throw new Error('quota'); writes.push(k); m.set(k, String(v)); },
+    removeItem: (k) => { m.delete(k); }
+  };
+  const cps = LX.localStorageCheckpoints(storage);
+  assert.equal(cps.load(), null);
+  const state = { version: 2, exportId: 'e1', startedAt: 't', resume: { offset: 0, sid: null }, parts: [] };
+  for (let i = 0; i < 1234; i++) {
+    state.parts.push([i, i * 10, i * 3, 'sha' + i]);
+    state.resume = { offset: i, sid: 's' + i };
+    writes = [];
+    cps.save(state);
+    // One block and the head per save, however many files there are.
+    assert.equal(writes.length, 2, 'save ' + i);
+  }
+  assert.deepEqual(cps.load(), state);
+  // A new page (new store object) reads the same thing and keeps going.
+  const cps2 = LX.localStorageCheckpoints(storage);
+  assert.deepEqual(cps2.load(), state);
+  state.parts.push([1234, 1, 1, 'x']);
+  cps2.save(state);
+  assert.deepEqual(cps.load(), state);
+  // A save cut short after the block but before the head: the previous checkpoint is still what loads.
+  const before = JSON.parse(JSON.stringify(state));
+  state.parts.push([1235, 1, 1, 'y']);
+  storage.failOn = (k) => !/:parts:/.test(k);
+  assert.throws(() => cps2.save(state));
+  storage.failOn = null;
+  assert.deepEqual(cps2.load(), before);
+  // Fewer files (a resume that starts again from an earlier point) drops the extra blocks.
+  state.parts.length = 300;
+  cps2.save(state);
+  assert.deepEqual(cps2.load(), state);
+  assert.equal([...m.keys()].filter((k) => /:parts:/.test(k)).length, 1);
+  // A different export replaces everything; clear removes everything.
+  const other = { version: 2, exportId: 'e2', startedAt: 't2', parts: [[1, 2, 3, 'z']] };
+  cps2.save(other);
+  assert.deepEqual(cps2.load(), other);
+  cps2.clear();
+  assert.equal(m.size, 0);
+  assert.equal(cps2.load(), null);
+  // A checkpoint written by 1.6.1 or earlier (one key, parts inside) still loads.
+  m.set('large_export:checkpoint:v2', JSON.stringify(other));
+  assert.deepEqual(LX.localStorageCheckpoints(storage).load(), other);
+});
+
+test('retry: concurrent-search limit and outages are waited out; Retry-After is honoured', async () => {
+  const mk = (seq) => {
+    let i = 0;
+    return new LX.SplunkWebApi({ base: '', app: 'search', document: { cookie: '' }, fetch: async () => {
+      const r = seq[Math.min(i++, seq.length - 1)];
+      return { ok: r.status < 300, status: r.status, headers: { get: (h) => (h === 'Retry-After' ? r.retryAfter : null) }, text: async () => r.body };
+    } });
+  };
+  const busy = { status: 503, body: JSON.stringify({ messages: [{ type: 'ERROR', text: 'Search not executed: The maximum number of concurrent historical searches on this instance has been reached.' }] }) };
+  const lb = { status: 503, body: '<html><body><h1>503 Service Temporarily Unavailable</h1></body></html>' };
+  const ok = { status: 201, body: '{"sid":"s1"}' };
+  const logs = [];
+  const rOpts = { baseDelay: 1, log: (l, m) => logs.push(m) };
+  // 7 refusals, and 7 load balancer pages, are more than the 5 tries a plain error gets.
+  const api = mk([...Array(7).fill(busy), ok]);
+  assert.equal(await LX.retry(() => api.dispatch({ search: 'search x' }), rOpts), 's1');
+  const apiLb = mk([...Array(7).fill(lb), ok]);
+  assert.equal(await LX.retry(() => apiLb.dispatch({ search: 'search x' }), rOpts), 's1');
+  assert.equal(logs.filter((m) => /concurrent search limit/.test(m)).length, 1, 'said once');
+  assert.ok(logs.some((m) => /503 Service Temporarily Unavailable/.test(m) && !/</.test(m)), 'HTML is stripped from the message');
+  // A page instead of JSON with status 200 is an error, not "no data".
+  const api2 = mk([{ status: 200, body: '<html>Sign in</html>' }]);
+  await assert.rejects(LX.retry(() => api2.getJob('s1'), { baseDelay: 1, tries: 2 }), /web page instead of data/);
+  const api3 = mk([{ status: 200, body: '{"rows":[["a' }, { status: 200, body: '{"fields":["a"],"rows":[["1"]]}' }]);
+  assert.deepEqual((await LX.retry(() => api3.fetchPage('s1', 0, 10), { baseDelay: 1 })).rows, [['1']]);
+  // Retry-After: the next request (any request) waits.
+  const api4 = mk([{ status: 429, body: '{"messages":[{"type":"ERROR","text":"slow down"}]}', retryAfter: '1' }, ok]);
+  const t0 = Date.now();
+  assert.equal(await LX.retry(() => api4.dispatch({ search: 'search x' }), { baseDelay: 1 }), 's1');
+  assert.ok(Date.now() - t0 >= 950, 'waited ' + (Date.now() - t0) + ' ms');
+});

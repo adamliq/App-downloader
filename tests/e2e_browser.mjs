@@ -275,6 +275,45 @@ try {
   assert.equal(await p2.inputValue('.lx-dt[data-for=earliest]'), '2023-11-14T14:00');
   await ctx2.close();
   console.log('date and time pickers + time zone + UTC OK');
+
+  // ---- 10. Bad weather, in the real page (FIXES.md 1.1-2.3) ----
+  // Sign-in pages instead of JSON, cut-off answers, the concurrent search limit,
+  // failed jobs, and a 3-second outage after which Splunk has forgotten its jobs.
+  await fetch(origin + '/_mock?' + new URLSearchParams({ reset: 1, opts: JSON.stringify({ html_rate: 0.04, badjson_rate: 0.04, busy_dispatches: 3, job_fail_rate: 0.1, outage_after: 45, outage_secs: 3, seed: 7 }) }));
+  const ctx3 = await browser.newContext();
+  const p3 = await ctx3.newPage();
+  p3.on('pageerror', (e) => { throw e; });
+  await p3.addInitScript(() => {
+    window.showDirectoryPicker = async () => (await navigator.storage.getDirectory()).getDirectoryHandle('weather-test', { create: true });
+  });
+  await p3.goto(page_url);
+  await p3.fill('textarea[name=search]', 'index=main');
+  await p3.fill('input[name=earliest]', String(1700000000 - 4 * 3600));
+  await p3.fill('input[name=latest]', '1700000000');
+  await p3.fill('input[name=slice]', '15m');
+  await p3.fill('input[name=pageSize]', '100');
+  await p3.fill('input[name=prefix]', 'weather');
+  await p3.click('.lx-start-folder');
+  await p3.waitForFunction(() => /Done:|ERROR/.test(document.querySelector('.lx-log').textContent), null, { timeout: 280000 });
+  const log10 = await p3.textContent('.lx-log');
+  assert.match(log10, /Done: 1,440 rows/, log10.slice(-1500));
+  assert.match(log10, /concurrent search limit/);
+  assert.match(log10, /web page instead of data|incomplete answer/);
+  const man10 = await p3.evaluate(async () => {
+    const dir = await (await navigator.storage.getDirectory()).getDirectoryHandle('weather-test');
+    return JSON.parse(await (await (await dir.getFileHandle('weather_manifest.json')).getFile()).text());
+  });
+  assert.equal(man10.rows, 1440);
+  const faults10 = (await (await fetch(origin + '/_mock')).json()).faults;
+  assert.ok(faults10.html > 0 && faults10.busy === 3 && faults10.outage > 0, JSON.stringify(faults10));
+  // Only "job disappeared, slice re-run" warnings are acceptable; nothing may say rows were skipped or lost.
+  assert.ok(man10.warnings.every((w) => /disappeared/.test(w)), JSON.stringify(man10.warnings));
+  await p3.click('.lx-verify');
+  await p3.waitForFunction(() => /Verified:|Verification failed/.test(document.querySelector('.lx-log').textContent), null, { timeout: 60000 });
+  assert.match(await p3.textContent('.lx-log'), /Verified: /);
+  await ctx3.close();
+  await fetch(origin + '/_mock?' + new URLSearchParams({ reset: 1 }));
+  console.log('bad weather in the browser OK: ' + JSON.stringify(faults10));
   console.log('E2E PASS');
 } finally {
   await browser.close();
