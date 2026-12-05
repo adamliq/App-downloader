@@ -43,6 +43,8 @@ Output: `prefix_part00001.csv.gz`, `prefix_part00002.csv.gz`, … plus `prefix_m
 
 **Time range.** Earliest and Latest take Splunk relative times (`-7d@d`, `@d`, `now`), or pick a date and time with the pickers under each box. "Time zone for picked times" sets the zone of the pickers: this computer's zone (the default), UTC, or any named zone. The form shows what Earliest and Latest are in UTC. Picked times are sent to Splunk as exact epoch times, so the user's Splunk time-zone preference does not shift them. Changing the zone keeps the picked clock time.
 
+**How it works.** See the diagram in [docs/HOW_IT_WORKS.md](docs/HOW_IT_WORKS.md).
+
 **Verify script.** Every export includes a PowerShell script (`<prefix>_verify.ps1`; `verify.ps1` from the command-line tool) that checks, without the app or Splunk, that every file is present and has the recorded size and SHA-256 checksum. Run it from a PowerShell window in the export folder: `powershell -ExecutionPolicy Bypass -File .\<prefix>_verify.ps1`. It prints each missing or different file and exits with 0 (all match) or 1. With checksums off it checks presence and size only. The script has not been run in PowerShell during development (PowerShell is not available in the build environment); its file list is tested against the files on disk.
 
 **When Splunk misbehaves.** The export waits out a lost connection or a Splunk restart (up to 10 minutes), a full search queue (up to 30 minutes) and `Retry-After`; it re-runs searches that fail or disappear; and it never treats a sign-in page or a cut-off answer as "no data". See [FIXES.md](FIXES.md).
