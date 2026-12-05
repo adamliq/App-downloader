@@ -1,0 +1,30 @@
+flowchart TB
+  subgraph SC["Splunk Cloud"]
+    web["Splunk Web<br/>(your signed-in session)<br/>Search REST API"]
+    idx[("Indexes")]
+    web --- idx
+  end
+
+  subgraph PC["Your computer: Edge or Chrome (export engine in a background worker)"]
+    form["Large Export dashboard<br/>search, time range, slice size,<br/>format, split size"]
+    s1["1. Resolve the time range,<br/>cut it into time slices"]
+    s2["2. Start one search job<br/>per slice (a few in parallel)"]
+    s3["3. Download the job's<br/>results in pages, in order"]
+    s4["4. Format rows (CSV / JSON Lines / raw),<br/>gzip, SHA-256, split by size"]
+    s5["5. Delete the job"]
+    cp[("Resume checkpoint<br/>in browser storage")]
+    form -- "Start" --> s1 --> s2 --> s3 --> s4 --> s5
+    s5 -. "next slice" .-> s2
+    s4 -. "saved after every file" .-> cp
+    cp -. "Resume after pause,<br/>crash or reload" .-> s2
+  end
+
+  subgraph OUT["Folder you chose"]
+    parts["prefix_part00001.csv.gz<br/>prefix_part00002.csv.gz ..."]
+    fin["prefix_manifest.json (rows, sizes, SHA-256)<br/>prefix_verify.ps1 (checks files and hashes)<br/>prefix_log_date_time.txt"]
+  end
+
+  web <-- "create job, as you,<br/>with your permissions" --> s2
+  web <-- "results pages (JSON)" --> s3
+  s4 -- "written straight to disk" --> parts
+  s5 -- "when all slices are done" --> fin

@@ -57,7 +57,23 @@ try {
   assert.ok(logFile, 'log file saved next to the export');
   assert.match(folder[logFile], /INFO Done: 1,440 rows/);
   const names = Object.keys(folder).filter((n) => n !== logFile).sort();
-  assert.deepEqual(names, ['web_manifest.json', 'web_part00001.csv.gz', 'web_part00002.csv.gz', 'web_part00003.csv.gz', 'web_part00004.csv.gz']);
+  assert.deepEqual(names, ['web_manifest.json', 'web_part00001.csv.gz', 'web_part00002.csv.gz', 'web_part00003.csv.gz', 'web_part00004.csv.gz', 'web_verify.ps1']);
+  // The PowerShell verify script lists every data file with the size and SHA-256 the file really has on disk.
+  const onDisk = await page.evaluate(async () => {
+    const dir = await (await navigator.storage.getDirectory()).getDirectoryHandle('export-test');
+    const out = {};
+    for await (const [name, h] of dir.entries()) {
+      const buf = await (await h.getFile()).arrayBuffer();
+      const hash = [...new Uint8Array(await crypto.subtle.digest('SHA-256', buf))].map((b) => b.toString(16).padStart(2, '0')).join('');
+      out[name] = [buf.byteLength, hash];
+    }
+    return out;
+  });
+  const listed = /\$list = @'\r\n([^]*?)\r\n'@/.exec(folder['web_verify.ps1'])[1].split('\r\n').map((l) => l.split('\t'));
+  assert.deepEqual(listed.map((l) => l[0]), names.filter((n) => n.endsWith('.gz')));
+  for (const [name, size, sha] of listed) assert.deepEqual([Number(size), sha], onDisk[name], name);
+  assert.equal(listed.reduce((a, l) => a + Number(l[3]), 0), 1440);
+  assert.match(await page.textContent('.lx-log'), /Saved web_verify\.ps1/);
   const manifest = JSON.parse(folder['web_manifest.json']);
   assert.equal(manifest.rows, 1440);
   const dataLines = names.filter((n) => n.endsWith('.gz')).map((n) => folder[n]).join('').match(/^\d{4}-\d\d-\d\dT/gm).length;
@@ -88,6 +104,7 @@ try {
   }
   assert.equal(rows, 720);
   assert.ok(downloads.some((d) => d.suggestedFilename() === 'dl_manifest.json'));
+  assert.ok(downloads.some((d) => d.suggestedFilename() === 'dl_verify.ps1'));
   assert.match(await page.textContent('.lx-log'), /Running in a background worker/);
   console.log('download mode OK:', downloads.length, 'files');
 

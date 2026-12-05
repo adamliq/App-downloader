@@ -64,7 +64,17 @@ class CliTest(unittest.TestCase):
         self.assertEqual(m['rows'], 6 * 360)
         parts = self.all_parts(m)
         self.assertEqual(len(parts), 6 * 4)  # 360 rows per slice / 100 per file
-        self.assertEqual(sorted(os.listdir(self.out)), sorted([p['file'] for p in parts] + ['manifest.json']))
+        self.assertEqual(sorted(os.listdir(self.out)), sorted([p['file'] for p in parts] + ['manifest.json', 'verify.ps1']))
+        # The PowerShell verify script lists every file with its size and hash as they are on disk.
+        with open(os.path.join(self.out, 'verify.ps1'), newline='') as f:
+            ps = f.read()
+        listed = [l.split('\t') for l in ps.split("$list = @'\r\n")[1].split("\r\n'@")[0].split('\r\n')]
+        self.assertEqual(sorted(l[0] for l in listed), sorted(p['file'] for p in parts))
+        for name, size, sha, rows in listed:
+            with open(os.path.join(self.out, name), 'rb') as f:
+                data = f.read()
+            self.assertEqual((int(size), sha), (len(data), hashlib.sha256(data).hexdigest()))
+        self.assertEqual(sum(int(l[3]) for l in listed), m['rows'])
         seqs = []
         for p in parts:
             with open(os.path.join(self.out, p['file']), 'rb') as f:
@@ -111,7 +121,7 @@ class CliTest(unittest.TestCase):
         self.assertIn('retrying', err)
         m = self.manifest()
         self.assertEqual(m['rows'], 3 * 360)
-        self.assertEqual(sorted(os.listdir(self.out)), sorted([p['file'] for p in self.all_parts(m)] + ['manifest.json']))
+        self.assertEqual(sorted(os.listdir(self.out)), sorted([p['file'] for p in self.all_parts(m)] + ['manifest.json', 'verify.ps1']))
 
     def test_resume_after_failure(self):
         lo = mock_splunkd.STATE.now - 3 * 3600
@@ -139,7 +149,7 @@ class CliTest(unittest.TestCase):
         self.assertIn('different settings', str(cm.exception))
         rc, _ = self.run_cli('--earliest', '-1h', '--format', 'jsonl', '--restart')
         self.assertEqual(rc, 0)
-        self.assertTrue(all('.jsonl' in n or n == 'manifest.json' for n in os.listdir(self.out)))
+        self.assertTrue(all('.jsonl' in n or n in ('manifest.json', 'verify.ps1') for n in os.listdir(self.out)))
 
     def test_schema_growth_rolls_csv_part(self):
         # Header from the first row only. The newest event in the last hour has

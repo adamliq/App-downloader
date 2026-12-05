@@ -34,6 +34,10 @@ Lines or raw events; SHA-256 checksums in the manifest and "Verify a folder";
 a log file saved with the export; the form can be prefilled from a link
 (?search=...&earliest=...&latest=... or ?sid=...).
 
+Every export also contains <prefix>_verify.ps1, a PowerShell script that checks
+that all files are present and match their SHA-256 checksums. Run it with:
+powershell -ExecutionPolicy Bypass -File .\<prefix>_verify.ps1
+
 Admins: restrict who can export with the app's or view's read permission.
 The "Large Export audit" dashboard (admins only) lists exports found in the
 audit log; the app tags its searches with a ```large_export:<id>``` comment.
