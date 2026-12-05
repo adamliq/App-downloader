@@ -34,7 +34,7 @@
 })(typeof self !== 'undefined' ? self : this, function () {
   'use strict';
 
-  var VERSION = '1.8.0';
+  var VERSION = '1.9.0';
   var CHECKPOINT_VERSION = 2;
   var CHECKPOINT_KEY = 'large_export:checkpoint:v2';
   var INTERNAL_KEEP = { _time: true, _raw: true };
@@ -269,6 +269,10 @@
 
   var NETWORK_PATIENCE_MS = 10 * 60 * 1000;
   var BUSY_PATIENCE_MS = 30 * 60 * 1000;
+  var RESUME_FILE_MS = 30 * 1000;
+  var PAGE_TARGET_BYTES = 64 * 1024 * 1024;   // aim for result pages of about this size (as written), far below the ~512 MB a browser can read
+  var PROBE_ROWS = 1000;
+  var SLICE_LOG_MAX = 10000;
   var offlineWaiters = 0;
 
   function isOffline() {
@@ -304,6 +308,7 @@
           if (!busySince) busySince = nowB;
           if (nowB - busySince >= busyPatience) throw e;
           if (opts.log && !busyLogged) opts.log('warn', 'Splunk is at its concurrent search limit (' + e.message.slice(0, 160) + '). Waiting for a free search slot; the export continues by itself.');
+          if (!busyLogged && opts.onBusy) opts.onBusy();
           busyLogged = true;
           delay = Math.min(Math.max(delay, base * 5), 30000);
         } else if (e.status && !e.outage) {
@@ -466,7 +471,8 @@
           close: function () { return w.close(); },
           abort: function () { return w.abort(); }
         };
-      }
+      },
+      remove: function (name) { return dirHandle.removeEntry(name); }
     };
   }
 
@@ -524,8 +530,23 @@
           },
           abort: function () { chunks = []; }
         };
-      }
+      },
+      remove: function (name) { delete files[name]; }
     };
+  }
+
+  /** A TSV cell: tab, newline, carriage return and backslash are written as \\t \\n \\r \\\\, so every row is one line. */
+  function tsvCell(v) {
+    if (v === null || v === undefined) return '';
+    var str = Array.isArray(v) ? v.join('\n') : String(v);
+    return /[\t\n\r\\]/.test(str) ? str.replace(/\\/g, '\\\\').replace(/\t/g, '\\t').replace(/\n/g, '\\n').replace(/\r/g, '\\r') : str;
+  }
+
+  /** Splunk's _time text (2026-12-04T09:30:00.000+11:00) as epoch seconds; anything else is left alone. */
+  function isoToEpoch(v) {
+    if (typeof v !== 'string') return v;
+    var t = Date.parse(v);
+    return isNaN(t) ? v : (t / 1000).toFixed(3);
   }
 
   // ------------------------------------------------------------------
@@ -535,7 +556,10 @@
   function PartManager(opts) {
     this.sinkFactory = opts.sinkFactory;
     this.prefix = opts.prefix;
-    this.format = opts.format === 'jsonl' || opts.format === 'raw' ? opts.format : 'csv';
+    this.format = opts.format === 'jsonl' || opts.format === 'raw' || opts.format === 'tsv' ? opts.format : 'csv';
+    this.delimited = this.format === 'csv' || this.format === 'tsv';   // has a header row
+    this.bom = !!opts.bom && this.delimited;                           // UTF-8 byte order mark, so Excel reads the file as UTF-8
+    this.timeFormat = opts.timeFormat === 'epoch' ? 'epoch' : 'iso';
     this.hash = !!opts.hash;
     this.gzip = !!opts.gzip;
     this.maxRows = opts.maxRows || 0;
@@ -551,7 +575,7 @@
   }
 
   PartManager.prototype.fileName = function (index) {
-    var ext = this.format === 'csv' ? '.csv' : this.format === 'raw' ? '.txt' : '.jsonl';
+    var ext = this.format === 'csv' ? '.csv' : this.format === 'tsv' ? '.tsv' : this.format === 'raw' ? '.txt' : '.jsonl';
     return this.prefix + '_part' + pad(index, 5) + ext + (this.gzip ? '.gz' : '');
   };
 
@@ -562,8 +586,9 @@
     if (this.hash) sink = hashingSink(sink); // hashes what lands on disk (the compressed bytes when gzip is on)
     if (this.gzip) sink = gzipSink(sink);
     this.current = { index: index, name: name, sink: sink, rows: 0, bytes: 0, header: header, buf: [], bufBytes: 0, first: null };
-    if (this.format === 'csv' && header) {
-      var line = csvLine(header);
+    if (this.bom) this._push('\uFEFF', 3);
+    if (this.delimited && header) {
+      var line = this.format === 'tsv' ? header.map(tsvCell).join('\t') + '\n' : csvLine(header);
       this._push(line, utf8Length(line, this.encoder));
     }
   };
@@ -632,7 +657,7 @@
     for (var f = 0; f < fields.length; f++) idx[fields[f]] = f;
     var cols = this._columns(fields);
 
-    if (this.format === 'csv') {
+    if (this.delimited) {
       // If this page has columns the open part's header lacks, start a new part.
       if (this.current) {
         var hdr = this.current.header;
@@ -647,7 +672,13 @@
       }
     }
     var map = cols.map(function (c) { return idx.hasOwnProperty(c) ? idx[c] : -1; });
-    var isCsv = this.format === 'csv';
+    var isCsv = this.delimited;
+    var isTsv = this.format === 'tsv';
+    // _time as epoch seconds instead of Splunk's ISO text.
+    if (this.timeFormat === 'epoch' && idx.hasOwnProperty('_time')) {
+      var tAt = idx._time;
+      for (var tr = 0; tr < rows.length; tr++) rows[tr][tAt] = isoToEpoch(rows[tr][tAt]);
+    }
     var rawAt = this.format === 'raw' ? (idx.hasOwnProperty('_raw') ? idx._raw : -1) : -2;
     if (rawAt === -1) throw new Error('The "raw events" format needs the _raw field, but these results do not have it. Remove commands that drop _raw (fields, table, stats ...) or pick another format.');
     var n = map.length;
@@ -663,8 +694,13 @@
         var rv = row[rawAt];
         line = (rv === null || rv === undefined ? '' : Array.isArray(rv) ? rv.join('\n') : String(rv)) + '\n';
       } else if (isCsv) {
-        for (var k = 0; k < n; k++) cells[k] = map[k] < 0 ? '' : csvCell(row[map[k]]);
-        line = cells.join(',') + '\n';
+        if (isTsv) {
+          for (var kt = 0; kt < n; kt++) cells[kt] = map[kt] < 0 ? '' : tsvCell(row[map[kt]]);
+          line = cells.join('\t') + '\n';
+        } else {
+          for (var k = 0; k < n; k++) cells[k] = map[k] < 0 ? '' : csvCell(row[map[k]]);
+          line = cells.join(',') + '\n';
+        }
       } else {
         line = '';
         for (var j = 0; j < n; j++) {
@@ -680,7 +716,7 @@
         await this.close(posAt(r));
         c = null;
       }
-      if (!this.current) await this._open(this.format === 'csv' ? cols.slice() : null);
+      if (!this.current) await this._open(this.delimited ? cols.slice() : null);
       c = this.current;
       if (!c.first) c.first = posAt(r);
       this._push(line, bytes.length);
@@ -889,6 +925,42 @@
     }
     var fields = ((data && data.fields) || []).map(function (f) { return typeof f === 'string' ? f : f.name; });
     return { fields: fields, rows: (data && data.rows) || [] };
+  };
+
+  /** Who is signed in: { username, roles }. */
+  SplunkWebApi.prototype.currentContext = async function (signal) {
+    var data = await this.request('GET', 'authentication/current-context', new URLSearchParams({ output_mode: 'json' }), null, signal);
+    var c = (data && data.entry && data.entry[0] && data.entry[0].content) || {};
+    return { username: c.username || '', roles: c.roles || [] };
+  };
+
+  /** A role's search limits: { jobs, diskMB }; null when the user may not read the role. */
+  SplunkWebApi.prototype.roleLimits = async function (role, signal) {
+    try {
+      var data = await this.request('GET', 'authorization/roles/' + encodeURIComponent(role), new URLSearchParams({ output_mode: 'json' }), null, signal);
+      var c = data.entry[0].content;
+      var jobs = parseInt(c.srchJobsQuota, 10), disk = parseInt(c.srchDiskQuota, 10);
+      return { jobs: isNaN(jobs) ? null : jobs, diskMB: isNaN(disk) ? null : disk };
+    } catch (e) {
+      if (isAbort(e)) throw e;
+      return null;
+    }
+  };
+
+  /** The time zone set in the user's Splunk preferences ('' = Splunk's default). */
+  SplunkWebApi.prototype.userTimeZone = async function (signal) {
+    var data = await this.request('GET', 'data/user-prefs/general', new URLSearchParams({ output_mode: 'json' }), null, signal);
+    var c = (data && data.entry && data.entry[0] && data.entry[0].content) || {};
+    return String(c.tz || '');
+  };
+
+  /** Saved searches and reports the user can see: [{ name, search, earliest, latest }]. */
+  SplunkWebApi.prototype.savedSearches = async function (signal) {
+    var data = await this.request('GET', 'saved/searches', new URLSearchParams({ output_mode: 'json', count: '500', search: 'disabled=0' }), null, signal);
+    return ((data && data.entry) || []).map(function (e) {
+      var c = e.content || {};
+      return { name: e.name, search: c.search || '', earliest: c['dispatch.earliest_time'] || '', latest: c['dispatch.latest_time'] || '' };
+    }).filter(function (x) { return x.search; }).sort(function (a, b) { return a.name.toLowerCase() < b.name.toLowerCase() ? -1 : 1; });
   };
 
   /** The most recent jobs of this user: [{ sid, custom }]. */
@@ -1147,7 +1219,10 @@
     auditTag: true,       // append a ```large_export:<id>``` comment so the searches can be found in _audit
     countCheck: false,    // run "<search> | stats count" per slice and compare
     autoSlice: false,     // count events first and size the slices from that
-    targetRows: 200000    // rows per slice aimed for by autoSlice
+    targetRows: 200000,   // rows per slice aimed for by autoSlice
+    bom: false,           // CSV/TSV: start each file with a UTF-8 byte order mark (for Excel)
+    timeFormat: 'iso',    // _time as Splunk returns it ('iso') or as epoch seconds ('epoch')
+    resumeFile: true      // keep <prefix>_resume.json in the folder while the export is unfinished
   };
 
   function normalizeConfig(cfg) {
@@ -1161,8 +1236,59 @@
     out.pageSize = Math.max(1, out.pageSize | 0);
     out.pageParallel = Math.max(1, Math.min(6, out.pageParallel | 0));
     if (['newest', 'oldest', 'mixed'].indexOf(out.order) < 0) out.order = 'newest';
+    if (['csv', 'tsv', 'jsonl', 'raw'].indexOf(out.format) < 0) out.format = 'csv';
+    out.timeFormat = out.timeFormat === 'epoch' ? 'epoch' : 'iso';
     out.targetRows = Math.max(100, out.targetRows | 0);
     return out;
+  }
+
+  /**
+   * Before an export: who is signed in and what their roles allow.
+   * Returns { username, roles, jobs, diskMB, parallel, notes: [[level, text]] };
+   * `parallel` is cfg.parallel, lowered if the roles allow fewer concurrent
+   * searches. Best effort: anything Splunk will not tell is left null.
+   */
+  async function preflight(api, cfg, signal) {
+    var out = { username: '', roles: [], jobs: null, diskMB: null, parallel: cfg.parallel, notes: [] };
+    try {
+      var who = await api.currentContext(signal);
+      out.username = who.username;
+      out.roles = who.roles;
+      var limits = await Promise.all(who.roles.map(function (r) { return api.roleLimits(r, signal); }));
+      // With several roles Splunk applies the most generous limit.
+      limits.forEach(function (l) {
+        if (!l) return;
+        if (l.jobs !== null) out.jobs = Math.max(out.jobs === null ? 0 : out.jobs, l.jobs);
+        if (l.diskMB !== null) out.diskMB = Math.max(out.diskMB === null ? 0 : out.diskMB, l.diskMB);
+      });
+    } catch (e) {
+      if (isAbort(e)) throw e;
+      return out;
+    }
+    if (out.jobs === null) return out;
+    out.notes.push(['info', 'Signed in as ' + out.username + '. Your role allows ' + out.jobs + ' concurrent search(es)' + (out.diskMB !== null ? ' and ' + out.diskMB.toLocaleString() + ' MB of search results on disk' : '') + '.']);
+    if (out.jobs > 0 && !cfg.sid) {
+      var per = cfg.countCheck ? 2 : 1;   // the count check runs a second search per slice
+      var allowed = Math.max(1, Math.floor((out.jobs - (out.jobs >= 3 ? 1 : 0)) / per));   // one slot is left for your other searches
+      if (cfg.parallel > allowed) {
+        out.parallel = allowed;
+        out.notes.push(['warn', 'Parallel jobs lowered from ' + cfg.parallel + ' to ' + allowed + ' to stay within that limit' + (cfg.countCheck ? ' (the count check doubles the searches)' : '') + '.']);
+      }
+    }
+    return out;
+  }
+
+  /** The fields found in a sample of the search's results: [{ field, count }], most common first. */
+  async function sampleFields(api, cfg, o) {
+    o = o || {};
+    var range = await api.resolveRange(cfg.earliest, cfg.latest, o.signal);
+    var t = await runTable(api, {
+      search: normalizeSearch(cfg.search) + ' | head 1000 | fieldsummary maxvals=0 | fields field count',
+      earliest: range.min > 0 ? range.min : undefined, latest: range.max, maxCount: 10000, signal: o.signal, rOpts: o.rOpts
+    });
+    var fi = t.fields.indexOf('field'), ci = t.fields.indexOf('count');
+    return t.rows.map(function (r) { return { field: String(r[fi]), count: parseInt(r[ci], 10) || 0 }; })
+      .sort(function (a, b) { return b.count - a.count || (a.field < b.field ? -1 : 1); });
   }
 
   /**
@@ -1188,7 +1314,17 @@
     var progress = ctx.onProgress || function () {};
     var checkpoints = ctx.checkpoints || memoryCheckpoints();
     var signal = ctx.signal;
-    var rOpts = { signal: signal, log: log, baseDelay: ctx.retryDelayMs, networkPatienceMs: ctx.networkPatienceMs };
+    var parallelNow = 0;   // set once the configuration is known
+    var rOpts = {
+      signal: signal, log: log, baseDelay: ctx.retryDelayMs, networkPatienceMs: ctx.networkPatienceMs,
+      // Splunk refused a search because too many are running: ask for fewer at a time from now on.
+      onBusy: function () {
+        if (parallelNow > 1) {
+          parallelNow--;
+          log('warn', 'Splunk is at its concurrent search limit, so parallel jobs are lowered to ' + parallelNow + ' for the rest of this run.');
+        }
+      }
+    };
     var state;
 
     function checkAbort() { if (signal && signal.aborted) throw abortError(); }
@@ -1236,6 +1372,7 @@
     }
 
     var cfg2 = state.config;
+    parallelNow = cfg2.parallel;
     // Checkpoints written before 1.4 have no order: they keep the old behaviour.
     var order = cfg2.order || 'mixed';
     var desc = order === 'newest';
@@ -1282,21 +1419,48 @@
     }
 
     function fill() {
-      while (win.length < cfg2.parallel) {
+      while (win.length < parallelNow) {
         var s = nextGridSlice();
         if (!s) break;
         win.push(s);
       }
     }
 
+    // The checkpoint is also kept as <prefix>_resume.json in the export folder
+    // (folder mode only), so an export can be resumed from another browser or
+    // computer, after site data was cleared, or when browser storage is full.
+    // It is written at most every RESUME_FILE_MS, and when the export stops.
+    var resumeName = cfg2.prefix + '_resume.json';
+    var canResumeFile = cfg2.resumeFile !== false && ctx.sinkFactory.kind !== 'download' && ctx.sinkFactory.kind !== 'memory-noresume';
+    var resumeFileAt = 0, resumeFileBusy = null, resumeFileBroken = false;
+    function writeResumeFile(force) {
+      if (!canResumeFile || resumeFileBroken) return Promise.resolve();
+      var now = Date.now();
+      if (!force && now - resumeFileAt < (ctx.resumeFileMs === undefined ? RESUME_FILE_MS : ctx.resumeFileMs)) return Promise.resolve();
+      if (resumeFileBusy) return force ? resumeFileBusy.then(function () { return writeResumeFile(true); }) : resumeFileBusy;
+      resumeFileAt = now;
+      var text = JSON.stringify(state);
+      resumeFileBusy = withTimeout((async function () {
+        var rs = await ctx.sinkFactory.open(resumeName);
+        await rs.write(new TextEncoder().encode(text));
+        await rs.close();
+      })(), 30000, 'Writing the resume file').catch(function (e) {
+        if (!resumeFileBroken) log('warn', 'Could not write ' + resumeName + ' (' + e.message + '). The export continues; Resume in this browser still works.');
+        resumeFileBroken = true;
+      }).then(function () { resumeFileBusy = null; });
+      return resumeFileBusy;
+    }
+
     function saveCheckpoint() {
+      writeResumeFile(false);
       if (checkpointBroken) return;   // storage is full: trying again for every file only costs time
       try {
         checkpoints.save(state);
       } catch (e) {
         if (!checkpointBroken) {
           checkpointBroken = true;
-          warn('Could not save the resume checkpoint (' + e.message + '). The export continues, but cannot be resumed if interrupted.');
+          warn('Could not save the resume checkpoint in the browser (' + e.message + '). The export continues. ' +
+            (canResumeFile ? 'If it is interrupted, use "Resume from a folder": ' + resumeName + ' in the export folder is kept up to date.' : 'It cannot be resumed if interrupted.'));
         }
       }
     }
@@ -1312,6 +1476,8 @@
       fieldList: cfg2.fieldList,
       ioTimeoutMs: ctx.ioTimeoutMs,
       hash: cfg2.hash,
+      bom: cfg2.bom,
+      timeFormat: cfg2.timeFormat,
       startIndex: state.parts.length + 1,
       onClose: function (info, pos) {
         state.parts.push(info.sha256 ? [info.rows, info.bytes_uncompressed, info.bytes, info.sha256] : [info.rows, info.bytes_uncompressed]);
@@ -1418,8 +1584,15 @@
 
     var pages = new Map(); // offset -> promise of a results page of the current job
     var narrowed = false;
+    // Rows per request. The first request of a run is a small probe; after
+    // every page the size is set so that a page is about PAGE_TARGET_BYTES,
+    // never more than the configured "Rows per request". Large events
+    // therefore never produce a page too big for the browser to read.
+    var pageRows = Math.min(cfg2.pageSize, PROBE_ROWS);
+    var pageRowsLogged = false;
     function requestPage(sid, offset) {
-      var p = retry(function () { return api.fetchPage(sid, offset, cfg2.pageSize, cfg2.fieldList, signal); }, rOpts);
+      var count = pageRows;
+      var p = retry(function () { return api.fetchPage(sid, offset, count, cfg2.fieldList, signal); }, rOpts);
       p.catch(function () {});
       return p;
     }
@@ -1448,7 +1621,7 @@
       while (win.length) {
         checkAbort();
         launch(win[0], reuseSid);
-        for (var k = 1; k < Math.min(win.length, cfg2.parallel); k++) launch(win[k], null);
+        for (var k = 1; k < Math.min(win.length, parallelNow); k++) launch(win[k], null);
 
         var s = win[0];
         emitProgress({ phase: 'searching' });
@@ -1544,6 +1717,18 @@
             if (!narrowed) log('info', 'Rows are large (' + formatBytes(pm.lastPageBytes / page.rows.length) + ' each), so result pages in flight are limited to ' + fit + ' to keep memory down.');
             narrowed = true;
           }
+          var rowBytes = Math.max(1, pm.lastPageBytes / page.rows.length);
+          var want = Math.max(1, Math.min(cfg2.pageSize, Math.floor(PAGE_TARGET_BYTES / rowBytes)));
+          // Follow the data up at once, and down as soon as rows get larger; ignore small changes.
+          if (want > pageRows * 1.25 || want < pageRows * 0.8 || (want === cfg2.pageSize && pageRows !== want)) {
+            if (want < cfg2.pageSize && !pageRowsLogged) {
+              pageRowsLogged = true;
+              log('info', 'Rows are about ' + formatBytes(rowBytes) + ' each, so ' + want.toLocaleString() + ' rows are requested at a time instead of ' + cfg2.pageSize.toLocaleString() + '.');
+            }
+            pageRows = want;
+            pageLen = 0;     // the next page tells the real length again
+            pages.clear();
+          }
           offset += page.rows.length;
           rowsThisRun += page.rows.length;
           cursor = { offset: offset, sid: res.sid };
@@ -1564,6 +1749,21 @@
           }
         }
         if (res.owned) api.deleteJob(res.sid).catch(function () {});
+        // Per-slice record for the manifest: [earliest, latest, rows, flag]. Runs of
+        // empty slices are merged, and the list stops growing at SLICE_LOG_MAX entries.
+        if (!s.existingSid) {
+          var sl = state.sliceLog || (state.sliceLog = []);
+          var lastSl = sl[sl.length - 1];
+          var flag = !complete ? 'incomplete' : truncated ? 'truncated' : 0;
+          var adjoining = lastSl && !lastSl[3] && !flag && lastSl[2] === 0 && offset === 0 && (lastSl[0] === s.latest || lastSl[1] === s.earliest);
+          if (adjoining) {
+            if (lastSl[0] === s.latest) lastSl[0] = s.earliest; else lastSl[1] = s.latest;
+          } else if (sl.length < SLICE_LOG_MAX) {
+            sl.push(flag ? [s.earliest, s.latest, offset, flag] : [s.earliest, s.latest, offset]);
+          } else {
+            state.sliceLogCut = true;
+          }
+        }
         win.shift();
         state.slicesDone++;
         fill();
@@ -1583,18 +1783,21 @@
         pending.push(p.then(function (r) { if (r.owned) return api.deleteJob(r.sid).catch(function () {}); }, function () {}));
       });
       var cleanup = Promise.all(pending);
+      var stoppedClean = false;
       if (inAddPage) {
         await pm.abort();
       } else {
         try {
           if (pm.current) await pm.close(cursor);
           else { state.resume = cursor; saveCheckpoint(); }
+          stoppedClean = true;   // the saved position matches the files on disk
         } catch (e2) {
           log('error', 'Could not finalize the open part: ' + e2.message);
           await pm.abort();
         }
       }
       await Promise.race([cleanup, new Promise(function (r) { setTimeout(r, 5000); })]);
+      if (stoppedClean) await writeResumeFile(true);
       if (logLines) logLines.push(new Date().toISOString() + (isAbort(err) ? ' WARN Paused.' : ' ERROR Stopped: ' + (err && err.message)));
       await writeLogFile();
       throw err;
@@ -1609,6 +1812,14 @@
       planned: state.planned || null,
       countCheck: canCount ? countChecks : null,
       slices: state.slicesDone,
+      // The time range as Splunk resolved it (epoch seconds), and what each slice returned.
+      range: state.grid ? { earliest: state.grid.min, latest: state.grid.max } : null,
+      sliceDetail: (state.sliceLog || []).map(function (e) {
+        var d = { earliest: e[0], latest: e[1], rows: e[2] };
+        if (e[3]) d.note = e[3];
+        return d;
+      }),
+      sliceDetailComplete: !state.sliceLogCut,
       rows: committedRows,
       bytes_uncompressed: committedBytes,
       parts: state.parts.map(function (p, i) {
@@ -1639,6 +1850,31 @@
     } catch (e) {
       if (isAbort(e)) throw e;
       log('warn', 'Could not save the PowerShell verify script (' + e.message + '). The export itself is complete; "Verify a folder" still works.');
+    }
+    // The same checksums in the format of "sha256sum -c" / "shasum -a 256 -c" (Linux, macOS, Git Bash).
+    if (cfg2.hash && manifest.parts.length) {
+      try {
+        await withTimeout((async function () {
+          var cs = await ctx.sinkFactory.open(cfg2.prefix + '_sha256.txt');
+          await cs.write(new TextEncoder().encode(manifest.parts.map(function (p) { return p.sha256 + '  ' + p.file + '\n'; }).join('')));
+          await cs.close();
+        })(), 30000, 'Writing the checksum file');
+      } catch (e) {
+        if (isAbort(e)) throw e;
+        log('warn', 'Could not save ' + cfg2.prefix + '_sha256.txt (' + e.message + ').');
+      }
+    }
+    // The export is complete: the resume file must not outlive it.
+    if (canResumeFile && resumeFileAt) {
+      try {
+        if (resumeFileBusy) await resumeFileBusy;
+        if (ctx.sinkFactory.remove) await withTimeout(Promise.resolve(ctx.sinkFactory.remove(resumeName)), 15000, 'Removing the resume file');
+        else {
+          var done = await ctx.sinkFactory.open(resumeName);
+          await done.write(new TextEncoder().encode(JSON.stringify({ complete: true, manifest: cfg2.prefix + '_manifest.json' }) + '\n'));
+          await done.close();
+        }
+      } catch (ignore) { /* a leftover resume file is harmless: resuming it finds nothing left to do */ }
     }
     checkpoints.clear();
     await cleanupJobs(api, state.exportId, cfg2.sid || null, log);
@@ -1873,7 +2109,7 @@
     entries.forEach(function (e) {
       if (known[e.name]) return;
       var ours = prefixes.some(function (pre) { return e.name.indexOf(pre) === 0; });
-      if (/\.crswap$/.test(e.name) || (ours && !/_log_[0-9_]+\.txt$/.test(e.name) && !/_verify\.ps1$/.test(e.name))) res.extras.push(e.name);
+      if (/\.crswap$/.test(e.name) || (ours && !/_log_[0-9_]+\.txt$/.test(e.name) && !/_(verify\.ps1|sha256\.txt|resume\.json)$/.test(e.name))) res.extras.push(e.name);
     });
     res.ok = res.problems.length === 0;
     return res;
@@ -2118,10 +2354,15 @@
     '  <div class="lx-intro">Export large search results in pieces. The search is split into time slices, each slice runs as its own job, and results are paged and written as split (optionally gzipped) files. In Chrome/Edge files stream straight into a folder you choose; other browsers download each part.</div>',
     '  <div class="lx-caps"></div>',
     '  <div class="lx-resume" hidden></div>',
+    '  <div class="lx-profiles"><label>Saved settings <select class="lx-profile"><option value="">(none)</option></select></label>',
+    '    <button class="btn lx-profile-save" title="Save the current form under a name.">Save as...</button>',
+    '    <button class="btn lx-profile-delete">Delete</button></div>',
     '  <fieldset class="lx-section"><legend>What to export</legend>',
     '    <div class="lx-row"><label><input type="radio" name="lx-mode" value="search" checked> Run a search</label>',
     '      <label><input type="radio" name="lx-mode" value="sid"> Results of an existing job (SID)</label></div>',
     '    <div class="lx-mode-search">',
+    '      <div class="lx-row lx-saved-row"><button class="btn lx-saved-load" title="Fill the form from one of your saved searches or reports.">Load a saved search...</button>',
+    '        <select class="lx-saved" hidden aria-label="Saved searches"></select></div>',
     '      <label class="lx-block">Search (SPL)<textarea name="search" rows="4" spellcheck="false" placeholder="index=main sourcetype=access_combined | fields _time host status uri"></textarea></label>',
     '      <div class="lx-grid">',
     '        <label title="A relative time such as -7d@d, or pick a date and time.">Earliest<input name="earliest" value="-24h@h"><input type="datetime-local" class="lx-dt" data-for="earliest" aria-label="Pick the earliest date and time"></label>',
@@ -2133,9 +2374,18 @@
     '        <label title="Leave on Default unless you know the search needs another mode. Fast skips field discovery.">Search mode<select name="searchMode"><option value="">Default</option><option value="fast">Fast</option><option value="smart">Smart</option><option value="verbose">Verbose</option></select></label>',
     '        <label title="Used when slices are sized automatically.">Target rows per slice<input name="targetRows" type="number" min="1000" value="200000"></label>',
     '      </div>',
+    '      <div class="lx-quick">Quick ranges:',
+    '        <button class="btn lx-q" data-e="-24h@h" data-l="now">Last 24 hours</button>',
+    '        <button class="btn lx-q" data-e="@d" data-l="now">Today</button>',
+    '        <button class="btn lx-q" data-e="-1d@d" data-l="@d">Yesterday</button>',
+    '        <button class="btn lx-q" data-e="-7d@d" data-l="@d">Last 7 days</button>',
+    '        <button class="btn lx-q" data-e="-30d@d" data-l="@d">Last 30 days</button>',
+    '        <button class="btn lx-q" data-e="-1mon@mon" data-l="@mon">Previous month</button>',
+    '        <button class="btn lx-since-last" hidden title="Earliest = where the last finished export of this search ended; Latest = now."></button>',
+    '      </div>',
     '      <div class="lx-timebar">',
     '        <label title="The time zone of the date and time pickers, and of typed dates without an offset.">Time zone for picked times<select name="timeZone"></select></label>',
-    '        <div class="lx-utc" aria-live="polite"><div>Earliest in UTC: <b class="lx-utc-earliest"></b></div><div>Latest in UTC: <b class="lx-utc-latest"></b></div></div>',
+    '        <div class="lx-utc" aria-live="polite"><div>Earliest in UTC: <b class="lx-utc-earliest"></b></div><div>Latest in UTC: <b class="lx-utc-latest"></b></div><div class="lx-range"></div></div>',
     '      </div>',
     '      <div class="lx-hint lx-time-hint"></div>',
     '      <label class="lx-check"><input type="checkbox" name="autoSlice"> Size slices automatically: count the events first (one extra search over the whole range), then cut slices of about the target size. Also warns about periods too dense to export.</label>',
@@ -2147,15 +2397,19 @@
     '  </fieldset>',
     '  <fieldset class="lx-section"><legend>Output</legend>',
     '    <div class="lx-grid">',
-    '      <label>Format<select name="format"><option value="csv">CSV</option><option value="jsonl">JSON Lines</option><option value="raw">Raw events (_raw only)</option></select></label>',
+    '      <label>Format<select name="format"><option value="csv">CSV</option><option value="tsv">TSV (tab-separated)</option><option value="jsonl">JSON Lines</option><option value="raw">Raw events (_raw only)</option></select></label>',
     '      <label title="Newest first costs nothing. Oldest first adds | reverse to every slice, which is slower.">Row order<select name="order"><option value="newest">Newest first</option><option value="oldest">Oldest first</option></select></label>',
     '      <label>Split every N MB/GB<input name="maxBytes" value="1GB"></label>',
     '      <label>Split every N rows<input name="maxRows" value="0"></label>',
     '      <label>Rows per request<input name="pageSize" type="number" min="1" value="50000"></label>',
     '      <label>Requests in flight<input name="pageParallel" type="number" min="1" max="6" value="3"></label>',
     '      <label>File name prefix<input name="prefix" value=""></label>',
+    '      <label title="How the _time column is written.">_time format<select name="timeFormat"><option value="iso">Date and time (as Splunk returns it)</option><option value="epoch">Epoch seconds</option></select></label>',
     '    </div>',
     '    <label class="lx-block">Fields (optional, comma-separated: fixes the column order and drops everything else)<input name="fieldList" placeholder="_time, host, source, _raw"></label>',
+    '    <div class="lx-row"><button class="btn lx-fields-pick" title="Runs the search on a sample of 1,000 results and lists the fields found.">Pick fields...</button></div>',
+    '    <div class="lx-fields-list" hidden></div>',
+    '    <label class="lx-check"><input type="checkbox" name="bom"> Excel-friendly CSV/TSV: start each file with a UTF-8 byte order mark, so Excel shows accented and non-Latin text correctly</label>',
     '    <label class="lx-check"><input type="checkbox" name="gzip" checked> gzip-compress each file (.gz)</label>',
     '    <label class="lx-check"><input type="checkbox" name="hash" checked> Record a SHA-256 checksum of every file in the manifest (needed by "Verify a folder")</label>',
     '    <label class="lx-check"><input type="checkbox" name="notify" checked> Show a desktop notification when the export finishes or stops while this tab is in the background</label>',
@@ -2167,7 +2421,13 @@
     '    <button class="btn lx-stop" disabled>Pause</button>',
     '    <button class="btn lx-estimate" title="Counts the events and samples their size. Runs one search over the whole range.">Estimate</button>',
     '    <button class="btn lx-verify" title="Checks the files of a finished export against its manifest.">Verify a folder</button>',
+    '    <button class="btn lx-resume-folder" title="Continue an unfinished export from the resume file in its folder: after clearing browser data, or on another computer.">Resume from a folder</button>',
     '  </div>',
+    '  <div class="lx-actions lx-queue-actions">',
+    '    <button class="btn lx-queue-add" title="Put the current form in the queue. Give each export its own file name prefix.">Add to queue</button>',
+    '    <button class="btn lx-queue-run" disabled>Run queue</button>',
+    '  </div>',
+    '  <div class="lx-queue" hidden></div>',
     '  <div class="lx-hint">Keep this tab open while the export runs. It may be in the background, but if Edge puts tabs to sleep, add this Splunk site under Settings &gt; System and performance &gt; "Never put these sites to sleep".</div>',
     '  <div class="lx-status" hidden>',
     '    <div class="lx-bar"><div class="lx-bar-fill"></div></div>',
@@ -2288,7 +2548,9 @@
         pageParallel: parseInt(field('pageParallel').value, 10) || 3,
         prefix: field('prefix').value.trim() || undefined,
         fieldList: field('fieldList').value.split(',').map(function (s) { return s.trim(); }).filter(Boolean),
-        hash: field('hash').checked
+        hash: field('hash').checked,
+        bom: field('bom').checked,
+        timeFormat: field('timeFormat').value
       };
       if (sidMode) {
         cfg.sid = field('sid').value.trim();
@@ -2317,6 +2579,11 @@
       btnStop.disabled = !running;
       btnEstimate.disabled = running;
       btnVerify.disabled = running || !hasFolderApi;
+      $('.lx-resume-folder').disabled = running || !hasFolderApi;
+      $('.lx-queue-add').disabled = running && !queueRunning;
+      $('.lx-queue-run').disabled = running || !hasFolderApi || !loadQueue().length;
+      $('.lx-fields-pick').disabled = running;
+      $('.lx-saved-load').disabled = running;
       rootEl.querySelectorAll('.lx-resume button').forEach(function (b) { b.disabled = running; });
     }
 
@@ -2381,7 +2648,9 @@
       } catch (e) { return null; }
     }
 
-    async function start(kind, resumeFrom) {
+    /** o.dir: write into this folder without asking (queue, resume from a folder). Resolves true when the export finished. */
+    async function start(kind, resumeFrom, o) {
+      o = o || {};
       var cfg = null;
       var awake = null;
       try {
@@ -2393,7 +2662,7 @@
           cfg = readConfig();
           if (cfg.gzip && !hasGzip) cfg.gzip = false;
           var old = checkpoints.load();
-          if (old && !win.confirm('Starting a new export discards the unfinished one. Continue?')) return;
+          if (old && !win.confirm('Starting a new export discards the unfinished one. Continue?')) return false;
           if (old && old.resume && old.resume.sid) makeApi(old.config.app).deleteJob(old.resume.sid).catch(function () {});
           if (old) cleanupJobs(makeApi(old.config.app), old.exportId, null);
           saveSettings();
@@ -2402,8 +2671,9 @@
         }
         var dir = null;
         if (kind === 'folder') {
-          if (resumeFrom) dir = await rememberedFolder();
-          var reused = !!dir;
+          if (o.dir) dir = o.dir;
+          else if (resumeFrom) dir = await rememberedFolder();
+          var reused = !!dir && !o.dir;
           if (!dir) dir = await chooseFolder(win);
           setRunning(true);
           await checkFolderWritable(dir);
@@ -2416,6 +2686,14 @@
         win.onbeforeunload = function () { return 'An export is running.'; };
 
         var app = resumeFrom ? resumeFrom.config.app : cfg.app;
+        // What the signed-in user's roles allow; parallel jobs are lowered to fit.
+        if (!resumeFrom && !cfg.sid) {
+          try {
+            var pf = await preflight(makeApi(app), cfg, controller.signal);
+            pf.notes.forEach(function (n) { log(n[0], n[1]); });
+            cfg.parallel = pf.parallel;
+          } catch (e) { if (isAbort(e)) throw e; }
+        }
         var manifest;
         var worker = canUseWorker ? await startWorker(win, workerUrl()) : null;
         if (worker) {
@@ -2444,8 +2722,10 @@
           });
         }
         folders.clear();
+        rememberLast(resumeFrom ? resumeFrom.config : cfg, manifest);
         if (manifest.warnings.length) log('warn', manifest.warnings.length + ' warning(s); see the manifest file.');
         announce('Done', manifest.rows.toLocaleString() + ' rows in ' + manifest.parts.length + ' file(s)' + (manifest.warnings.length ? ', ' + manifest.warnings.length + ' warning(s)' : '') + '.');
+        return true;
       } catch (e) {
         if (isAbort(e) && !controller) log('warn', 'Cancelled.');
         else if (isAbort(e)) { log('warn', 'Paused. Everything up to the last completed file is saved; use Resume to continue.'); announce('Paused', 'Use Resume to continue.'); }
@@ -2461,13 +2741,15 @@
         controller = null;
         setRunning(false);
         showResume();
+        showSinceLast();
       }
+      return false;
     }
 
     // ---- remembered settings and links from elsewhere -----------------
     var SETTINGS_KEY = 'large_export:settings:v1';
     var SETTING_FIELDS = ['search', 'earliest', 'latest', 'slice', 'parallel', 'app', 'maxCount', 'timeZone', 'searchMode', 'targetRows', 'autoSlice', 'countCheck', 'auditTag',
-      'allFields', 'format', 'order', 'maxBytes', 'maxRows', 'pageSize', 'pageParallel', 'fieldList', 'gzip', 'hash', 'dropInternal'];
+      'allFields', 'format', 'order', 'maxBytes', 'maxRows', 'pageSize', 'pageParallel', 'fieldList', 'gzip', 'hash', 'dropInternal', 'timeFormat', 'bom'];
 
     function setField(name, value) {
       var el = field(name);
@@ -2633,10 +2915,324 @@
       showUtc();
     });
 
+    // ---- range summary: length of the range and number of slices, or what is wrong with it ----
+    function epochOf(name) {
+      var v = field(name).value.trim();
+      var d = parseAbsoluteTime(v, zone());
+      if (d) return d.getTime() / 1000;
+      return /^\d+(\.\d+)?$/.test(v) ? parseFloat(v) : null;
+    }
+    function showRange() {
+      var el = $('.lx-range');
+      var e = epochOf('earliest'), l = epochOf('latest');
+      el.className = 'lx-range';
+      if (e === null || l === null) { el.textContent = ''; return; }
+      if (!(l > e)) { el.textContent = 'Earliest is not before Latest: nothing would be exported.'; el.className = 'lx-range lx-bad'; return; }
+      var txt = 'Range: ' + formatDuration(l - e);
+      try {
+        var step = parseDuration(field('slice').value);
+        if (step > 0) {
+          var n = Math.ceil((l - e) / step);
+          txt += ' = ' + n.toLocaleString() + ' slice' + (n === 1 ? '' : 's') + ' of ' + formatDuration(step);
+          if (n > 20000) txt += '. That is a lot of searches: consider a larger slice size.';
+        } else txt += ', one search (no slicing)';
+      } catch (ignore) { txt += ' (the slice size is not valid)'; }
+      el.textContent = txt;
+    }
+    ['earliest', 'latest', 'slice'].forEach(function (n) { field(n).addEventListener('input', showRange); });
+    pickers.forEach(function (pk) { pk.addEventListener('change', showRange); });
+    tzSelect.addEventListener('change', showRange);
+
+    function setRange(e, l) {
+      field('earliest').value = e;
+      field('latest').value = l;
+      pickers.forEach(syncPicker);
+      showUtc();
+      showRange();
+      showSinceLast();
+    }
+
+    // ---- quick ranges ----
+    rootEl.querySelectorAll('.lx-q').forEach(function (b) {
+      b.addEventListener('click', function () { setRange(b.getAttribute('data-e'), b.getAttribute('data-l')); });
+    });
+
+    // ---- "since the last export" of the same search ----
+    var LAST_KEY = 'large_export:last:v1';
+    function loadLast() { try { return JSON.parse(win.localStorage.getItem(LAST_KEY) || '{}') || {}; } catch (e) { return {}; } }
+    function searchKey(spl) { return String(spl || '').replace(/\s+/g, ' ').trim(); }
+    function rememberLast(cfg, manifest) {
+      try {
+        if (!cfg || !cfg.search || !manifest.range) return;
+        var all = loadLast();
+        all[searchKey(cfg.search)] = { latest: manifest.range.latest, finishedAt: manifest.finishedAt, prefix: cfg.prefix || '' };
+        var keys = Object.keys(all);
+        // Keep the 50 most recent searches.
+        keys.sort(function (a, b) { return all[a].finishedAt < all[b].finishedAt ? -1 : 1; }).slice(0, Math.max(0, keys.length - 50)).forEach(function (k) { delete all[k]; });
+        win.localStorage.setItem(LAST_KEY, JSON.stringify(all));
+      } catch (ignore) { /* optional */ }
+    }
+    function showSinceLast() {
+      var btn = $('.lx-since-last');
+      var rec = loadLast()[searchKey(field('search').value)];
+      btn.hidden = !rec;
+      if (rec) btn.textContent = 'Since the last export (' + utcText(new Date(rec.latest * 1000)) + ')';
+    }
+    $('.lx-since-last').addEventListener('click', function () {
+      var rec = loadLast()[searchKey(field('search').value)];
+      if (!rec) return;
+      // The exact end of the last export, as epoch seconds: no gap and no overlap.
+      setRange(String(rec.latest), 'now');
+      log('info', 'Earliest is set to where the last export of this search ended (' + utcText(new Date(rec.latest * 1000)) + '). Events that reached Splunk late, with a time before that, are not picked up.');
+    });
+    field('search').addEventListener('input', showSinceLast);
+
+    // ---- named sets of settings, and the queue (both are snapshots of the form) ----
+    function snapshot() {
+      var out = { prefix: field('prefix').value, sid: field('sid').value, sidMode: rootEl.querySelector('input[name="lx-mode"]:checked').value === 'sid' };
+      SETTING_FIELDS.forEach(function (n) { var el = field(n); out[n] = el.type === 'checkbox' ? el.checked : el.value; });
+      return out;
+    }
+    function applySnapshot(snap) {
+      SETTING_FIELDS.forEach(function (n) { if (field(n).type !== 'checkbox' || !field(n).disabled) setField(n, snap[n]); });
+      setField('prefix', snap.prefix || '');
+      setField('sid', snap.sid || '');
+      setMode(!!snap.sidMode);
+      if (tzSelect.selectedIndex < 0) tzSelect.value = '';
+      pickers.forEach(syncPicker);
+      showUtc();
+      showRange();
+      showSinceLast();
+    }
+    var PROFILES_KEY = 'large_export:profiles:v1';
+    var profileSel = $('.lx-profile');
+    function loadProfiles() { try { return JSON.parse(win.localStorage.getItem(PROFILES_KEY) || '{}') || {}; } catch (e) { return {}; } }
+    function showProfiles(selected) {
+      var all = loadProfiles();
+      profileSel.innerHTML = '';
+      var none = doc.createElement('option');
+      none.value = '';
+      none.textContent = '(none)';
+      profileSel.appendChild(none);
+      Object.keys(all).sort().forEach(function (name) {
+        var op = doc.createElement('option');
+        op.value = name;
+        op.textContent = name;
+        profileSel.appendChild(op);
+      });
+      profileSel.value = selected && all[selected] ? selected : '';
+    }
+    profileSel.addEventListener('change', function () {
+      var snap = loadProfiles()[profileSel.value];
+      if (snap) { applySnapshot(snap); log('info', 'Loaded the saved settings "' + profileSel.value + '".'); }
+    });
+    $('.lx-profile-save').addEventListener('click', function () {
+      var name = win.prompt('Name for these settings:', profileSel.value || '');
+      name = name === null ? '' : String(name).trim().slice(0, 80);
+      if (!name) return;
+      try {
+        var all = loadProfiles();
+        all[name] = snapshot();
+        win.localStorage.setItem(PROFILES_KEY, JSON.stringify(all));
+        showProfiles(name);
+        log('info', 'Saved the settings as "' + name + '".');
+      } catch (e) { log('error', 'Could not save the settings: ' + e.message); }
+    });
+    $('.lx-profile-delete').addEventListener('click', function () {
+      var name = profileSel.value;
+      if (!name || !win.confirm('Delete the saved settings "' + name + '"?')) return;
+      var all = loadProfiles();
+      delete all[name];
+      win.localStorage.setItem(PROFILES_KEY, JSON.stringify(all));
+      showProfiles('');
+    });
+
+    // ---- queue: several exports, one after another, into one folder ----
+    var QUEUE_KEY = 'large_export:queue:v1';
+    var queueEl = $('.lx-queue');
+    var queueRunning = false;
+    function loadQueue() { try { return JSON.parse(win.localStorage.getItem(QUEUE_KEY) || '[]') || []; } catch (e) { return []; } }
+    function saveQueue(q) { win.localStorage.setItem(QUEUE_KEY, JSON.stringify(q)); showQueue(); }
+    function showQueue() {
+      var q = loadQueue();
+      queueEl.hidden = !q.length;
+      queueEl.innerHTML = '';
+      q.forEach(function (item, i) {
+        var row = doc.createElement('div');
+        row.className = 'lx-queue-item';
+        var label = doc.createElement('span');
+        label.textContent = (i + 1) + '. ' + (item.prefix || '(no prefix)') + ': ' + (item.sidMode ? 'job ' + item.sid : searchKey(item.search).slice(0, 90) + '  [' + item.earliest + ' to ' + item.latest + ']');
+        row.appendChild(label);
+        var rm = doc.createElement('button');
+        rm.className = 'btn';
+        rm.textContent = 'Remove';
+        rm.disabled = queueRunning;
+        rm.addEventListener('click', function () { var cur = loadQueue(); cur.splice(i, 1); saveQueue(cur); });
+        row.appendChild(rm);
+        queueEl.appendChild(row);
+      });
+      $('.lx-queue-run').textContent = 'Run queue' + (q.length ? ' (' + q.length + ')' : '');
+      $('.lx-queue-run').disabled = !q.length || !hasFolderApi || !!controller;
+    }
+    $('.lx-queue-add').addEventListener('click', function () {
+      try {
+        readConfig();   // refuse a form that could not start
+        var snap = snapshot();
+        if (!snap.prefix.trim()) throw new Error('Give the export a file name prefix before adding it to the queue: every export in the queue goes into the same folder.');
+        var q = loadQueue();
+        if (q.some(function (it) { return it.prefix.trim() === snap.prefix.trim(); })) throw new Error('The queue already has an export with the prefix "' + snap.prefix.trim() + '". Use another prefix.');
+        q.push(snap);
+        saveQueue(q);
+        log('info', 'Added to the queue (' + q.length + ' waiting).');
+      } catch (e) { log('error', e.message); }
+    });
+    $('.lx-queue-run').addEventListener('click', async function () {
+      if (controller || queueRunning || !loadQueue().length) return;
+      var dir;
+      try {
+        dir = await chooseFolder(win);
+      } catch (e) { if (!isAbort(e)) log('error', e.message); return; }
+      queueRunning = true;
+      var done = 0, total = loadQueue().length;
+      var summary = [];
+      try {
+        for (;;) {
+          var q = loadQueue();
+          if (!q.length) break;
+          applySnapshot(q[0]);
+          var name = q[0].prefix;
+          var ok = await start('folder', null, { dir: dir });
+          if (!ok) { summary.push('"' + name + '" did not finish; the queue stopped. ' + (total - done) + ' export(s) are still in the queue.'); break; }
+          done++;
+          summary.push('"' + name + '" finished.');
+          var rest = loadQueue();
+          rest.shift();
+          saveQueue(rest);
+        }
+      } finally {
+        queueRunning = false;
+        showQueue();
+        setRunning(false);
+        summary.forEach(function (line) { log('info', 'Queue: ' + line); });
+        if (done === total) log('info', 'Queue: all ' + total + ' export(s) finished.');
+      }
+    });
+
+    // ---- resume from the resume file in a folder ----
+    $('.lx-resume-folder').addEventListener('click', async function () {
+      if (controller) return;
+      try {
+        var dir = await chooseFolder(win);
+        var names = [];
+        for await (var entry of dir.values()) { if (entry.kind === 'file' && /_resume\.json$/.test(entry.name)) names.push(entry.name); }
+        if (!names.length) throw new Error('This folder has no resume file (*_resume.json). A finished export has none; an unfinished one written in "download parts" mode has none either.');
+        if (names.length > 1) throw new Error('This folder has ' + names.length + ' unfinished exports (' + names.sort().join(', ') + '). Move the files of the one you want to continue into a folder of their own.');
+        var st = JSON.parse(await (await (await dir.getFileHandle(names[0])).getFile()).text());
+        if (st.complete) throw new Error('That export is already finished.');
+        if (st.version !== CHECKPOINT_VERSION || !st.config) throw new Error(names[0] + ' was written by an incompatible version of the app.');
+        var mine = checkpoints.load();
+        if (mine && mine.exportId !== st.exportId && !win.confirm('This browser has another unfinished export ("' + mine.config.prefix + '"). Resuming from the folder discards it. Continue?')) return;
+        await start('folder', st, { dir: dir });
+      } catch (e) {
+        if (!isAbort(e)) log('error', e.message || String(e));
+      }
+    });
+
+    // ---- load a saved search ----
+    var savedSel = $('.lx-saved');
+    var savedList = [];
+    $('.lx-saved-load').addEventListener('click', async function () {
+      try {
+        savedList = await makeApi(field('app').value.trim() || 'search').savedSearches();
+        savedSel.innerHTML = '';
+        var first = doc.createElement('option');
+        first.value = '';
+        first.textContent = savedList.length ? 'Choose one of ' + savedList.length + ' saved searches...' : 'No saved searches found';
+        savedSel.appendChild(first);
+        savedList.forEach(function (sv, i) {
+          var op = doc.createElement('option');
+          op.value = String(i);
+          op.textContent = sv.name;
+          savedSel.appendChild(op);
+        });
+        savedSel.hidden = false;
+      } catch (e) { log('error', 'Could not list the saved searches: ' + e.message); }
+    });
+    savedSel.addEventListener('change', function () {
+      var sv = savedList[parseInt(savedSel.value, 10)];
+      if (!sv) return;
+      field('search').value = sv.search;
+      setMode(false);
+      if (sv.earliest || sv.latest) setRange(sv.earliest || '', sv.latest || 'now');
+      showSinceLast();
+      log('info', 'Loaded the saved search "' + sv.name + '"' + (sv.earliest || sv.latest ? ' with its time range.' : '. It has no time range of its own: set Earliest and Latest.'));
+    });
+
+    // ---- pick the fields from a sample ----
+    var fieldsEl = $('.lx-fields-list');
+    function chosenFields() { return field('fieldList').value.split(',').map(function (x) { return x.trim(); }).filter(Boolean); }
+    $('.lx-fields-pick').addEventListener('click', async function () {
+      var ctl = new AbortController();
+      try {
+        var cfg = readConfig();
+        if (cfg.sid) throw new Error('Picking fields needs a search, not an existing job.');
+        controller = ctl;
+        setRunning(true);
+        log('info', 'Sampling 1,000 results to list their fields...');
+        var found = await sampleFields(makeApi(cfg.app), cfg, { signal: ctl.signal, rOpts: { signal: ctl.signal, log: log } });
+        if (!found.length) { log('warn', 'The sample returned no results in this time range.'); return; }
+        var chosen = chosenFields();
+        fieldsEl.innerHTML = '';
+        fieldsEl.hidden = false;
+        found.forEach(function (f) {
+          var lab = doc.createElement('label');
+          lab.className = 'lx-field';
+          var cb = doc.createElement('input');
+          cb.type = 'checkbox';
+          cb.value = f.field;
+          cb.checked = chosen.indexOf(f.field) >= 0;
+          cb.addEventListener('change', function () {
+            var cur = chosenFields().filter(function (x) { return x !== f.field; });
+            if (cb.checked) cur.push(f.field);
+            field('fieldList').value = cur.join(', ');
+          });
+          lab.appendChild(cb);
+          lab.appendChild(doc.createTextNode(' ' + f.field + ' (' + f.count.toLocaleString() + ')'));
+          fieldsEl.appendChild(lab);
+        });
+        log('info', found.length + ' field(s) found. Tick the ones to export, in the order you want the columns; leave all unticked to export everything.');
+      } catch (e) {
+        if (isAbort(e)) log('warn', 'Cancelled.'); else log('error', e.message || String(e));
+      } finally {
+        controller = null;
+        setRunning(false);
+      }
+    });
+
+    // ---- the time zone from the user's Splunk preferences, as a choice ----
+    function offerSplunkZone() {
+      makeApi(field('app').value.trim() || 'search').userTimeZone().then(function (tz) {
+        if (!tz || !isTimeZone(tz) || rootEl.querySelector('.lx-splunk-tz')) return;
+        var keep = tzSelect.value;
+        var op = doc.createElement('option');
+        op.value = tz;
+        op.className = 'lx-splunk-tz';
+        op.textContent = 'Splunk profile (' + tz + ')';
+        tzSelect.insertBefore(op, tzSelect.options[1] || null);
+        // Keep whatever was selected (the new entry is the first with that value).
+        tzSelect.value = keep;
+      }).catch(function () { /* optional */ });
+    }
+
     restoreSettings();
     if (tzSelect.selectedIndex < 0) tzSelect.value = '';
     pickers.forEach(syncPicker);
     showUtc();
+    showRange();
+    showProfiles('');
+    showQueue();
+    showSinceLast();
+    if (opts.splunkTimeZone !== false) offerSplunkZone();
     setRunning(false);
     btnEstimate.addEventListener('click', estimate);
     btnVerify.addEventListener('click', verify);
@@ -2672,6 +3268,9 @@
     parseAbsoluteTime: parseAbsoluteTime,
     toSplunkTime: toSplunkTime,
     buildVerifyScript: buildVerifyScript,
+    preflight: preflight, normalizeConfig: normalizeConfig,
+    sampleFields: sampleFields,
+    tsvCell: tsvCell,
     zonedIso: zonedIso,
     zoneOffsetMinutes: zoneOffsetMinutes,
     utcText: utcText,

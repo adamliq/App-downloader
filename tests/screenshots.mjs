@@ -120,6 +120,33 @@ try {
   await page.fill('.lx-dt[data-for=earliest]', '2023-11-14T11:00');
   await page.fill('.lx-dt[data-for=latest]', '2023-11-14T17:00');
   await timeShot('time_picked_in_another_zone');
+
+  // Form features added in 1.9.0.
+  page.on('dialog', (d) => (d.type() === 'prompt' ? d.accept('Nightly web export') : d.accept()));
+  await page.goto(url);
+  await page.evaluate(() => { for (const k of Object.keys(localStorage)) if (/large_export:(queue|profiles)/.test(k)) localStorage.removeItem(k); });
+  await page.reload();
+  await page.click('.lx-saved-load');
+  await page.waitForSelector('.lx-saved:not([hidden])');
+  await page.selectOption('.lx-saved', { label: 'All web traffic' });
+  await page.fill('textarea[name=search]', 'index=main');
+  await page.selectOption('select[name=timeZone]', 'UTC');
+  await page.fill('.lx-dt[data-for=earliest]', '2023-11-14T16:00');
+  await page.fill('.lx-dt[data-for=latest]', '2023-11-14T22:00');
+  await page.fill('input[name=slice]', '15m');
+  await page.click('.lx-fields-pick');
+  await page.waitForSelector('.lx-fields-list:not([hidden]) input[value=host]');
+  for (const f of ['_time', 'host', 'status', '_raw']) await page.check('.lx-fields-list input[value=' + f + ']');
+  await page.selectOption('select[name=format]', 'tsv');
+  await page.selectOption('select[name=timeFormat]', 'epoch');
+  await page.fill('input[name=prefix]', 'web_tuesday');
+  await page.click('.lx-queue-add');
+  await page.fill('.lx-dt[data-for=earliest]', '2023-11-13T16:00');
+  await page.fill('.lx-dt[data-for=latest]', '2023-11-13T22:00');
+  await page.fill('input[name=prefix]', 'web_monday');
+  await page.click('.lx-queue-add');
+  await page.click('.lx-profile-save');
+  await shot('form_features');
 } finally {
   await browser.close();
   proc.kill();

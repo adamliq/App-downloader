@@ -60,8 +60,18 @@ nothing needed fixing. All 9 CLI stress scenarios pass.
 - Unit tests: 31 pass. CLI unit tests: 12 pass. Browser tests: all 10 sections pass.
 - AppInspect on the 1.7.0 package: no errors, failures or warnings.
 
+## Version 1.9.0 (app) and 2.3.0 (command line)
+
+| # | Found | Fix | Test |
+|---|---|---|---|
+| 6.1 | Wide rows made the first results page far larger than needed (see 0.1). | The first page asks for at most 1,000 rows; later pages are sized to about 64 MB from the rows seen. | `large-rows-page-size`, unit test |
+| 6.2 | At the concurrent search limit the app kept asking for as many jobs as before. | After a refusal it runs one job fewer at a time for the rest of the run. | `busy-lowers-parallel` |
+| 6.3 | The resume checkpoint lived only in browser storage (5 MB, one browser). | A resume file is also kept in the export folder and removed when the export finishes. "Resume from a folder" reads it. | `resume-from-folder`, browser test section 11 |
+| 6.4 | The command-line exporter gave up after `--retries` tries at the concurrent search limit or during an outage, ignored `Retry-After`, and logged raw HTML. | Same behaviour as the app: wait up to 30 and 10 minutes, honour `Retry-After`, strip HTML. | `busy` in `stress_cli.py`, unit tests |
+| 6.5 | The test harness let a stopped run keep writing after its replacement had started. | Harness only: writes from a stopped run are refused, as a closed browser tab would. | `crash-storm`, `stalled-disk` |
+
 ## Known limits, not fixed
 
-- With checksums on, the checkpoint outgrows browser storage (about 5 million characters) at about 63,000 files. The export still finishes, but cannot be resumed past that point. Use a larger split size.
+- With checksums on, the checkpoint outgrows browser storage (about 5 million characters) at about 63,000 files. From 1.9.0 the resume file in the export folder still allows a resume (folder mode only); it is rewritten at most every 30 seconds, so up to 30 seconds of files are redone.
 - A single event over about 500 MB cannot be exported through a browser.
 - Five failed or vanished jobs in a row for the same slice stop the export; Resume continues from the last saved file.

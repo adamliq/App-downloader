@@ -156,7 +156,7 @@ try {
     for (const name of names) {
       const f = await (await dir.getFileHandle(name)).getFile();
       if (name.endsWith('manifest.json')) { manifest = JSON.parse(await f.text()); continue; }
-      if (/_log_[0-9_]+\.txt$/.test(name) || /_verify\.ps1$/.test(name)) continue;
+      if (/_log_[0-9_]+\.txt$/.test(name) || /_(verify\.ps1|sha256\.txt|resume\.json)$/.test(name)) continue;
       files++;
       diskBytes += f.size;
       let s = f.stream();

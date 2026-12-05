@@ -27,3 +27,12 @@
 .lx-timebar label { display: flex; flex-direction: column; font-size: 12px; }
 .lx-timebar select { min-width: 260px; }
 .lx-utc { font-size: 12px; line-height: 1.6; }
+.lx-profiles, .lx-quick, .lx-saved-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 6px 0; font-size: 12px; }
+.lx-quick .btn, .lx-profiles .btn { padding: 2px 8px; font-size: 12px; }
+.lx-range { color: #5c6773; }
+.lx-range.lx-bad { color: #c0392b; font-weight: bold; }
+.lx-fields-list { display: flex; flex-wrap: wrap; gap: 2px 16px; margin: 6px 0; padding: 6px 8px; border: 1px solid #c3cbd4; border-radius: 3px; max-height: 180px; overflow: auto; font-size: 12px; }
+.lx-queue-actions { margin-top: 6px; }
+.lx-queue { margin: 6px 0; font-size: 12px; }
+.lx-queue-item { display: flex; gap: 10px; align-items: center; padding: 2px 0; }
+.lx-queue-item .btn { padding: 1px 6px; font-size: 11px; }

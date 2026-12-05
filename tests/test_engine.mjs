@@ -720,3 +720,75 @@ sys.stdout.buffer.write(se.build_verify_script('web_verify.ps1', json.loads(sys.
 `, JSON.stringify(parts)], { cwd: new URL('..', import.meta.url).pathname, encoding: 'utf8' });
   assert.equal(py, ps);
 });
+
+test('TSV with byte order mark and epoch _time; checksum file; slice detail and range in the manifest; no resume file left', async () => {
+  await mock({ reset: 1 });
+  const sink = LX.memorySinkFactory();
+  const m = await LX.runExport({
+    api: api(), sinkFactory: sink, log: quiet,
+    config: { search: 'index=main', earliest: String(1700000000 - 7200), latest: '1700000000', sliceSec: 3600, format: 'tsv', bom: true,
+      timeFormat: 'epoch', fieldList: ['_time', 'seq', 'mv', '_raw'], prefix: 'tv', gzip: false }
+  });
+  assert.equal(m.rows, 720);
+  assert.deepEqual(m.range, { earliest: 1699992800, latest: 1700000000 });
+  assert.equal(m.sliceDetailComplete, true);
+  assert.deepEqual(m.sliceDetail.map((s) => s.rows), [360, 360]);
+  assert.equal(m.sliceDetail.reduce((a, s) => a + (s.latest - s.earliest), 0), 7200);
+  const buf = Buffer.from(sink.files['tv_part00001.tsv']);
+  assert.deepEqual([...buf.subarray(0, 3)], [0xEF, 0xBB, 0xBF]);
+  assert.equal(buf.length, m.parts[0].bytes);
+  const lines = buf.toString('utf8').slice(1).trimEnd().split('\n');
+  assert.equal(lines[0], '_time\tseq\tmv\t_raw');
+  assert.equal(lines.length, 721);
+  for (const l of lines.slice(1)) {
+    const c = l.split('\t');
+    assert.equal(c.length, 4, l);
+    assert.match(c[0], /^1699\d{6}\.\d{3}$/);
+    assert.ok(!/[\r]/.test(l));
+  }
+  assert.equal(LX.tsvCell('a\tb\nc\\d'), 'a\\tb\\nc\\\\d');
+  const sums = Buffer.from(sink.files['tv_sha256.txt']).toString();
+  assert.equal(sums, m.parts.map((p) => p.sha256 + '  ' + p.file + '\n').join(''));
+  assert.equal(createHash('sha256').update(buf).digest('hex'), m.parts[0].sha256);
+  assert.ok(!('tv_resume.json' in sink.files));
+  assert.ok('tv_verify.ps1' in sink.files);
+  assert.deepEqual([LX.normalizeConfig({ search: 'x', timeFormat: 'weird' }).timeFormat, LX.normalizeConfig({ search: 'x', format: 'xml' }).format], ['iso', 'csv']);
+});
+
+test('pre-flight check: role limits lower the parallelism and are reported', async () => {
+  await mock({ reset: 1, opts: JSON.stringify({ roles: ['user'], role_quotas: { user: [3, 100] } }) });
+  const pf = await LX.preflight(api(), LX.normalizeConfig({ search: 'index=main', earliest: '-1h', parallel: 6, prefix: 'p' }));
+  assert.equal(pf.username, 'tester');
+  assert.deepEqual([pf.jobs, pf.diskMB, pf.parallel], [3, 100, 2]);
+  assert.ok(pf.notes.some(([level, text]) => level === 'warn' && /2/.test(text)), JSON.stringify(pf.notes));
+  await mock({ reset: 1 });
+  const ok = await LX.preflight(api(), LX.normalizeConfig({ search: 'index=main', earliest: '-1h', parallel: 4, prefix: 'p' }));
+  assert.deepEqual([ok.jobs, ok.parallel], [10, 4]);
+  assert.ok(!ok.notes.some(([level]) => level === 'warn'));
+});
+
+test('field picker sample lists the fields of the search', async () => {
+  await mock({ reset: 1 });
+  const fields = await LX.sampleFields(api(), LX.normalizeConfig({ search: 'index=main', earliest: '-1h', latest: 'now', prefix: 'p' }), {});
+  const names = fields.map((f) => f.field || f.name || f[0]);
+  for (const f of ['_time', '_raw', 'host', 'seq']) assert.ok(names.includes(f), f + ' in ' + JSON.stringify(names));
+  const st = await mock();
+  assert.equal(st.jobs.length, 0);
+});
+
+test('the first results page is small, and later pages are sized from the rows seen', async () => {
+  await mock({ reset: 1, opts: JSON.stringify({ pad: 20000 }) });
+  const a = api();
+  const counts = [];
+  const orig = a.fetchPage.bind(a);
+  a.fetchPage = (sid, offset, n, ...rest) => { counts.push(n); return orig(sid, offset, n, ...rest); };
+  const logs = [];
+  const sink = LX.memorySinkFactory();
+  const m = await LX.runExport({ api: a, sinkFactory: sink, log: (l, msg) => logs.push(msg),
+    config: { search: 'index=main', earliest: '-10h', latest: 'now', sliceSec: 0, pageSize: 50000, prefix: 'pg', hash: false } });
+  assert.equal(m.rows, 3600);
+  assert.equal(counts[0], 1000, 'probe');
+  const later = counts.filter((n) => n !== 1000);
+  assert.ok(later.length && later.every((n) => n > 1000 && n < 50000), JSON.stringify(counts));
+  assert.ok(logs.some((l) => /rows are requested at a time/.test(l)), logs.join('\n'));
+});

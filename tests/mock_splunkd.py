@@ -366,7 +366,7 @@ class Handler(BaseHTTPRequestHandler):
         if roll < base + o.get('html_rate', 0) + o.get('badjson_rate', 0):
             STATE.faults['badjson'] = STATE.faults.get('badjson', 0) + 1
             return self._send(200, b'{"preview":false,"init_offset":0,"fields":["_time","_raw"],"rows":[["2023-11-14T22:13:19.000+00:00","event 1699', 'application/json')
-        if rel == 'search/jobs' and self.command == 'POST' and p.get('exec_mode') != 'oneshot':
+        if rel in ('search/jobs', 'search/v2/jobs/export', 'search/jobs/export') and self.command == 'POST' and p.get('exec_mode') != 'oneshot':
             with STATE.lock:
                 busy = STATE.opts.get('busy_dispatches', 0) > 0
                 if busy:
@@ -378,6 +378,23 @@ class Handler(BaseHTTPRequestHandler):
             return self._create_job(p)
         if rel in ('search/v2/jobs/export', 'search/jobs/export') and self.command == 'POST':
             return self._export(p)
+        # -- who am I, what may I do, my preferences, my saved searches --
+        if rel == 'authentication/current-context' and self.command == 'GET':
+            return self._send(200, {'entry': [{'name': 'context', 'content': {'username': 'tester', 'roles': STATE.opts.get('roles', ['user', 'power'])}}]})
+        m = re.match(r'^authorization/roles/([^/]+)$', rel)
+        if m and self.command == 'GET':
+            quotas = STATE.opts.get('role_quotas', {'user': [3, 100], 'power': [10, 500]})
+            if m.group(1) not in quotas:
+                return self._err(403, 'insufficient permission to access this resource')
+            q = quotas[m.group(1)]
+            return self._send(200, {'entry': [{'name': m.group(1), 'content': {'srchJobsQuota': q[0], 'srchDiskQuota': q[1], 'rtSrchJobsQuota': 6}}]})
+        if rel == 'data/user-prefs/general' and self.command == 'GET':
+            return self._send(200, {'entry': [{'name': 'general', 'content': {'tz': STATE.opts.get('user_tz', 'Europe/Berlin')}}]})
+        if rel == 'saved/searches' and self.command == 'GET':
+            return self._send(200, {'entry': [
+                {'name': 'Errors last week', 'content': {'search': 'index=main status=500', 'dispatch.earliest_time': '-7d@d', 'dispatch.latest_time': '@d'}},
+                {'name': 'All web traffic', 'content': {'search': 'index=web | fields _time host status', 'dispatch.earliest_time': '-24h', 'dispatch.latest_time': 'now'}},
+                {'name': 'No time range', 'content': {'search': '| inputlookup hosts.csv', 'dispatch.earliest_time': '', 'dispatch.latest_time': ''}}]})
         if rel == 'search/jobs' and self.command == 'GET':
             with STATE.lock:
                 entries = [{'name': sid, 'content': {'sid': sid, 'custom': j.get('custom') or {}}} for sid, j in STATE.jobs.items()]
@@ -422,6 +439,13 @@ class Handler(BaseHTTPRequestHandler):
                 b = (t[0] if isinstance(t, tuple) else t) // span * span
                 counts[b] = counts.get(b, 0) + 1
             table = (['t', 'count'], [[str(b), str(c)] for b, c in sorted(counts.items())])
+        elif re.search(r'\|\s*head \d+\s*\|\s*fieldsummary maxvals=0\s*\|\s*fields field count\s*$', spl):
+            sample = [make_event(t, STATE.opts) for t in event_times(e, l, STATE.opts)[:1000]]
+            seen = {}
+            for ev in sample:
+                for k in ev:
+                    seen[k] = seen.get(k, 0) + 1
+            table = (['field', 'count'], [[k, str(c)] for k, c in seen.items()])
         elif re.search(r'\|\s*stats count\s*$', spl):
             table = (['count'], [[str(len(event_times(e, l, STATE.opts)))]])
         if table:

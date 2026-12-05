@@ -28,7 +28,8 @@ function diskSink(dir) {
         close: async () => { await fh.close(); await fs.promises.rename(tmp, path.join(dir, name)); },
         abort: async () => { await fh.close().catch(() => {}); await fs.promises.unlink(tmp).catch(() => {}); }
       };
-    }
+    },
+    remove: (name) => fs.promises.unlink(path.join(dir, name))
   };
 }
 
@@ -91,10 +92,16 @@ async function runToCompletion(sc, dir) {
   // nothing is closed, and we resume from whatever checkpoint was last saved.
   let crashesLeft = sc.crashes || 0, crashes = 0, crashed = null;
   const sink = {
+    kind: 'folder',
+    remove: (name) => disk.remove(name),
     open: async (name) => {
       const f = await disk.open(name);
+      const mine = runEpoch;
+      const isPart = name.includes('_part');
       return {
         write: (u8) => {
+          if (mine !== runEpoch) return new Promise(() => {});   // a run that "died" never writes again
+          if (!isPart) return f.write(u8);                       // faults are injected into the data files
           if (stallsLeft > 0 && --writesUntilStall <= 0) { stallsLeft--; writesUntilStall = 3 + Math.floor(rand() * 10); return new Promise(() => {}); }
           if (crashesLeft > 0 && --writesUntilCrash <= 0) { crashed && crashed(); return new Promise(() => {}); }
           if (diskFullIn > 0 && --diskFullIn === 0) { const e = new Error('The operation failed because it would cause the application to exceed its storage quota.'); e.name = 'QuotaExceededError'; return Promise.reject(e); }
@@ -104,6 +111,7 @@ async function runToCompletion(sc, dir) {
       };
     }
   };
+  let runEpoch = 0;
   let diskFullIn = sc.diskFullAfter || 0;
   let stallsLeft = sc.stalls || 0, writesUntilStall = 3 + Math.floor(rand() * 10);
   let writesUntilCrash = 2 + Math.floor(rand() * (sc.crashEvery || 10));
@@ -112,6 +120,7 @@ async function runToCompletion(sc, dir) {
   let pagesUntilPause = sc.pauses ? 1 + Math.floor(rand() * sc.pauseEvery) : Infinity;
   let pausesLeft = sc.pauses || 0;
   for (;;) {
+    runEpoch++;
     const ctrl = new AbortController();
     const api = makeApi();
     if (pausesLeft > 0) {
@@ -121,11 +130,16 @@ async function runToCompletion(sc, dir) {
         return real(...a);
       };
     }
-    const resumeFrom = cps.load();
+    // "Resume from a folder": the browser's checkpoint is gone; <prefix>_resume.json in the folder is used.
+    let resumeFrom = cps.load();
+    if (sc.resumeFromFile && (pauses || resumes)) {
+      cps.clear();
+      resumeFrom = JSON.parse(fs.readFileSync(path.join(dir, sc.config.prefix + '_resume.json'), 'utf8'));
+    }
     const crash = new Promise((res) => { crashed = () => res('crash'); });
     try {
       const run = LX.runExport({
-        api, sinkFactory: sink, checkpoints: cps, signal: ctrl.signal, retryDelayMs: 20, ioTimeoutMs: sc.ioTimeoutMs,
+        api, sinkFactory: sink, checkpoints: cps, signal: ctrl.signal, retryDelayMs: 20, ioTimeoutMs: sc.ioTimeoutMs, resumeFileMs: sc.resumeFileMs,
         config: resumeFrom ? undefined : sc.config, resumeFrom: resumeFrom || undefined,
         log: (lvl, m) => logs.push(lvl + ' ' + m)
       });
@@ -283,6 +297,21 @@ const SCENARIOS = {
     opts: { step: 1 }, diskFullAfter: 12, maxResumes: 1, expectResumes: 1, expectError: /disk is full/i,
     config: { search: 'index=main', earliest: String(NOW - 4 * 3600), latest: String(NOW), sliceSec: 900, parallel: 2, pageSize: 500, maxRows: 2000, format: 'csv', gzip: true }
   },
+  'resume-from-folder': {
+    desc: 'paused 6 times; every resume uses <prefix>_resume.json from the folder, as if the browser had forgotten the export',
+    opts: { step: 2 }, pauses: 6, pauseEvery: 12, resumeFromFile: true, resumeFileMs: 0,
+    config: { search: 'index=main', earliest: String(NOW - 6 * 3600), latest: String(NOW), sliceSec: 900, parallel: 2, pageSize: 300, maxRows: 700, format: 'csv', gzip: true }
+  },
+  'large-rows-page-size': {
+    desc: '1 MB events: the page size must drop after the probe, with no oversized request (max_body would blank it)', expectLog: /rows are requested at a time/,
+    opts: { step: 20, huge_every: 1, max_body: 100 << 20 }, maxresultrows: 50000,
+    config: { search: 'index=main', earliest: String(NOW - 2 * 3600), latest: String(NOW), sliceSec: 0, parallel: 1, format: 'jsonl', gzip: true }
+  },
+  'busy-lowers-parallel': {
+    desc: 'concurrent search limit hit: parallel jobs are lowered for the rest of the run', expectLog: /parallel jobs are lowered to/,
+    opts: { step: 2, busy_dispatches: 6 },
+    config: { search: 'index=main', earliest: String(NOW - 4 * 3600), latest: String(NOW), sliceSec: 900, parallel: 4, format: 'csv', gzip: true }
+  },
 
   // ---- limits: run only when named, or with LIMITS=1 ----
   'limit-files-20k': {
@@ -388,12 +417,19 @@ try {
         report = JSON.parse(execFileSync('python3', [path.join(here, 'validate.py'), JSON.stringify(spec)], { encoding: 'utf8', maxBuffer: 1 << 26 }));
       } catch (e) { report = JSON.parse(e.stdout); }
       res.validation = report;
+      // The checksum file must satisfy the real sha256sum, and no resume file may outlive a finished export.
+      if (sc.config.hash !== false) {
+        try { execFileSync('sha256sum', ['-c', '--quiet', prefix + '_sha256.txt'], { cwd: dir, encoding: 'utf8', stdio: 'pipe' }); res.sha256sum = 'OK'; }
+        catch (e) { res.sha256sum = String(e.stderr || e.message).slice(0, 200); report.ok = false; }
+      }
+      if (fs.existsSync(path.join(dir, prefix + '_resume.json'))) { res.resumeFileLeft = true; report.ok = false; }
       res.rows = report.found;
       res.files = report.files;
       res.warnings = r.manifest.warnings.length;
       res.warningSamples = [...new Set(r.manifest.warnings.map((w) => w.replace(/\[.*?\)/, '[..)').replace(/[\d,]+ rows/, 'N rows')))].slice(0, 3);
       res.ok = report.ok && (sc.expectTruncation ? report.missing > 0 && res.warnings > 0 : sc.expectWarnings ? res.warnings > 0 && r.resumes === 0 : sc.expectResumes ? r.resumes === sc.expectResumes : res.warnings === 0 || r.pauses > 0 || r.resumes > 0 || r.crashes > 0 ||
         (sc.allowWarnings && r.manifest.warnings.every((w) => sc.allowWarnings.test(w))));
+      if (sc.expectLog) { res.ok = res.ok && r.logs.some((l) => sc.expectLog.test(l)); }
       if (sc.expectError) { res.ok = res.ok && r.errors.some((e) => sc.expectError.test(e)); }
       if (sc.expectNoEarly) { res.early = st.faults.early || 0; res.ok = res.ok && !res.early; }
       if (sc.expectPageShrink) { res.pageShrinkLogged = r.logs.some((l) => /too large for the browser/.test(l)); res.ok = res.ok && res.pageShrinkLogged && res.warnings === 0; }

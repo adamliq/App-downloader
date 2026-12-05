@@ -102,6 +102,9 @@ Files are named per slice, because slices finish out of order when run in parall
 | Situation | What happens |
 |---|---|
 | 5xx / 429 / connection reset | The slice is retried with exponential backoff (`--retries`, default 4). Its partial files are discarded first. |
+| Splunk is at its concurrent search limit (503) | Waited out for up to 30 minutes; does not use up `--retries`. |
+| A gateway answers 502/503/504 for an unreachable Splunk | Waited out for up to 10 minutes; does not use up `--retries`. |
+| `Retry-After` on an answer | Honoured, up to 5 minutes. |
 | Stream cut part-way or stalled | Detected (incomplete data / `--timeout`), then retried as above. |
 | A slice still fails after the retries | It's marked `failed` in the manifest, other slices continue, and the exit code is 2. Re-run to retry just the failed slices. |
 | Ctrl-C / SIGTERM | Workers stop, finished slices are kept, and the exit code is 130. Re-run to resume. |

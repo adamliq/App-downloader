@@ -56,9 +56,12 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = '2.2.0'
+VERSION = '2.3.0'
 INTERNAL_KEEP = {'_time', '_raw'}
 TRANSFORMING_RE = re.compile(r'\|\s*(stats|chart|timechart|top|rare|dedup|sort|head|tail|transaction|eventstats|streamstats|join|append|appendcols|tstats|inputlookup|rest|dbinspect|metadata|geostats|xyseries|untable)\b', re.I)
+BUSY_PATIENCE = 1800    # seconds to wait out Splunk's concurrent search limit
+OUTAGE_PATIENCE = 600   # seconds to wait out a load balancer answering for an unreachable Splunk
+RETRY_AFTER_MAX = 300   # longest Retry-After that is honoured, in seconds
 PROGRESS_EVERY = 2000  # rows between progress/stop checks in workers
 
 
@@ -153,12 +156,46 @@ def log(msg):
 # ----------------------------------------------------------------------------
 
 class SplunkError(Exception):
-    def __init__(self, msg, retryable=False):
+    def __init__(self, msg, retryable=False, busy=False, outage=False, retry_after=0):
         super().__init__(msg)
         self.retryable = retryable
+        self.busy = busy                # refused: concurrent search limit reached
+        self.outage = outage            # a gateway answered instead of Splunk
+        self.retry_after = retry_after  # seconds the server asked us to stay away
 
-    def __reduce__(self):  # keep `retryable` across process boundaries
-        return (SplunkError, (str(self), self.retryable))
+    def __reduce__(self):  # keep the flags across process boundaries
+        return (SplunkError, (str(self), self.retryable, self.busy, self.outage, self.retry_after))
+
+
+def plain_text(body):
+    """Readable one-line text from an error body that may be an HTML page."""
+    body = re.sub(r'(?is)<(script|style)\b.*?</\1>', ' ', body)
+    body = re.sub(r'<[^>]*>', ' ', body)
+    return re.sub(r'\s+', ' ', body).strip()[:300]
+
+
+def wait_for(e, state, tries, base=2):
+    """Seconds to wait before trying again after error `e`, or None to give up.
+
+    `state` is a dict kept by the caller across tries of one piece of work.
+    The concurrent search limit and gateway outages are waited out by time,
+    not by number of tries; everything else is limited to `tries` retries.
+    """
+    if not e.retryable:
+        return None
+    now = time.time()
+    extra = min(RETRY_AFTER_MAX, max(0, e.retry_after))
+    for flag, patience in (('busy', BUSY_PATIENCE), ('outage', OUTAGE_PATIENCE)):
+        if getattr(e, flag):
+            since = state.setdefault(flag + '_since', now)
+            if now - since < patience:
+                n = state[flag + '_n'] = state.get(flag + '_n', 0) + 1
+                return max(extra, min(30, base * 2 ** (n - 1)))
+            return None
+    state['n'] = state.get('n', 0) + 1
+    if state['n'] > tries:
+        return None
+    return max(extra, min(60, base * 2 ** (state['n'] - 1)))
 
 
 class Stopped(Exception):
@@ -205,11 +242,18 @@ class Client:
             return urllib.request.urlopen(req, timeout=self.timeout, context=self.ctx)
         except urllib.error.HTTPError as e:
             body = e.read().decode('utf-8', 'replace')
+            from_splunk = True
             try:
                 msg = '; '.join(m.get('text', '') for m in json.loads(body).get('messages', []))
+            except (ValueError, AttributeError, TypeError):
+                msg, from_splunk = plain_text(body), False
+            try:
+                after = float(e.headers.get('Retry-After') or 0)
             except ValueError:
-                msg = re.sub(r'\s+', ' ', body)[:300]
-            raise SplunkError('HTTP %d on %s: %s' % (e.code, path, msg), retryable=e.code >= 500 or e.code == 429) from None
+                after = 0
+            raise SplunkError('HTTP %d on %s: %s' % (e.code, path, msg), retryable=e.code >= 500 or e.code == 429,
+                              busy=e.code == 503 and bool(re.search(r'(?i)maximum number of concurrent|concurrency_limit', msg)),
+                              outage=e.code in (502, 503, 504) and not from_splunk, retry_after=after) from None
         except (urllib.error.URLError, OSError) as e:
             raise SplunkError('connection error on %s: %s' % (path, getattr(e, 'reason', e)), retryable=True) from None
 
@@ -330,13 +374,16 @@ def iter_json_stream(resp, chunk_size=1 << 20):
 
 
 def retry(fn, tries, stop=None):
-    for attempt in range(tries + 1):
+    state = {}
+    while True:
         try:
             return fn()
         except SplunkError as e:
-            if not e.retryable or attempt == tries:
+            delay = wait_for(e, state, tries)
+            if delay is None:
                 raise
-            delay = min(60, 2 ** (attempt + 1))
+            if e.busy and state['busy_n'] == 1:
+                log('Splunk is at its concurrent search limit; waiting for a free slot (up to %d min)' % (BUSY_PATIENCE // 60))
             if stop is not None and stop.wait(delay):
                 raise Stopped()
             if stop is None:
@@ -606,9 +653,8 @@ def _count(n):
 def export_slice(s):
     """Export one slice (runs in a worker process). Returns (rows, parts)."""
     a, client, stop = _W['args'], _W['client'], _W['stop']
-    attempt = 0
+    state = {}
     while True:
-        attempt += 1
         w = SliceWriter(a.out, a.prefix, s['n'], a.format, a.gzip, a.split_size, a.split_rows,
                         a.fields, not a.keep_internal, a.schema_lookahead, a.gzip_level)
         rows = counted = 0
@@ -633,10 +679,15 @@ def export_slice(s):
         except SplunkError as e:
             w.discard()
             _count(-counted)
-            if not e.retryable or attempt > a.retries:
+            delay = wait_for(e, state, a.retries, a.retry_base)
+            if delay is None:
                 raise
-            delay = min(60, a.retry_base * 2 ** (attempt - 1))
-            log('slice %d: %s; retrying in %gs (attempt %d/%d)' % (s['n'], e, delay, attempt + 1, a.retries + 1))
+            if e.busy or e.outage:
+                if state.get('busy_n', 0) + state.get('outage_n', 0) == 1 or delay >= 30:
+                    log('slice %d: %s; waiting %gs (%s)' % (s['n'], e, delay, 'Splunk is at its concurrent search limit'
+                                                             if e.busy else 'Splunk is not reachable behind its gateway'))
+            else:
+                log('slice %d: %s; retrying in %gs (attempt %d/%d)' % (s['n'], e, delay, state['n'] + 1, a.retries + 1))
             if stop.wait(delay):
                 raise Stopped()
         except BaseException:
