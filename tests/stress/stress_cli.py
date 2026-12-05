@@ -185,6 +185,18 @@ def sc_chaos(mock, out):
         m.get('rows', 0), m.get('files', 0), faults, log.count('retrying'), problems[:3] or log[-300:] if rc else problems[:3])
 
 
+def sc_bad_weather(mock, out):
+    """Sign-in/proxy pages and cut-off JSON with status 200, and a short outage: no rows may be lost (FIXES.md)."""
+    opts = {'step': 2, 'html_rate': 0.08, 'badjson_rate': 0.08, 'outage_after': 60, 'outage_secs': 3}
+    mock.ctl(reset=1, opts=opts)
+    rc, log = run_cli(cli_args(mock, out, '--search', 'index=main', '--earliest', str(NOW - 12 * H), '--latest', str(NOW),
+                               '--slice', '5m', '--parallel', '4', '--split-size', '200KB', '--retries', '8'))
+    m, problems = check_export(out, opts)
+    faults = mock.ctl()['faults']
+    return rc == 0 and not problems and faults.get('html', 0) > 0 and faults.get('outage', 0) > 0, 'rows=%d files=%d faults=%s retries_logged=%d %s' % (
+        m.get('rows', 0), m.get('files', 0), faults, log.count('retrying'), problems[:3] or log[-400:])
+
+
 def sc_stalls(mock, out):
     """Streams that stop sending (connection stays open) must be detected by --timeout and retried."""
     opts = {'step': 2, 'stream_stall_rate': 0.15}
@@ -323,7 +335,7 @@ def _mb(n):
     return '%.1f MB' % (n / 2 ** 20)
 
 
-SCENARIOS = {'chaos': sc_chaos, 'stalls': sc_stalls, 'ctrl-c': sc_ctrl_c, 'kill-9': sc_kill9,
+SCENARIOS = {'chaos': sc_chaos, 'bad-weather': sc_bad_weather, 'stalls': sc_stalls, 'ctrl-c': sc_ctrl_c, 'kill-9': sc_kill9,
              'schema': sc_schema, 'sid': sc_sid, 'verify': sc_verify, 'estimate': sc_estimate}
 
 

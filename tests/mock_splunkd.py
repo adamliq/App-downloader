@@ -48,6 +48,16 @@ DEFAULT_OPTS = {
     'wide': 0,           # number of extra fields f0..fN on every event
     'drift': 0,          # each event gets one of N rotating field names (schema drift)
     'huge_every': 0,     # every Nth event carries a 1 MB field
+    'huge_bytes': 1048576,  # size of that field
+    'html_rate': 0.0,    # chance a call answers 200 with an HTML page (SSO sign-in page, proxy error page)
+    'busy_dispatches': 0,  # this many dispatches in a row are refused: concurrent search limit reached
+    'job_fail_rate': 0.0,  # chance a job ends FAILED (search process died)
+    'retry_after': 0,    # 429/503 faults carry Retry-After: N seconds
+    'badjson_rate': 0.0, # chance a 200 answer is cut-off JSON
+    'outage_after': 0,   # after this many API calls Splunk is down for outage_secs (load balancer 503 pages), and comes back with no jobs
+    'outage_secs': 0,
+    'status_vanish_rate': 0.0,  # chance a status poll finds the job gone (404)
+    'max_body': 0,       # responses larger than this arrive empty (what Chromium does above ~512 MB)
     'gap_hours': 0,      # no events in hours where hour % gap_hours == 0
     'burst': {},         # {"<epoch>": count}: many events with the same timestamp
     'error_rate': 0.0,   # chance of 503/429 on status/results/dispatch
@@ -124,7 +134,7 @@ def make_event(t, opts=None):
     if o['drift']:
         ev['drift_%d' % (n % o['drift'])] = str(n)
     if o['huge_every'] and n % o['huge_every'] == 0:
-        ev['huge'] = ('%d ' % n) * (1048576 // (len(str(n)) + 1))
+        ev['huge'] = ('%d ' % n) * (o['huge_bytes'] // (len(str(n)) + 1))
     return ev
 
 
@@ -174,6 +184,8 @@ class State:
         self.require_csrf = True
         self.requests = []
         self.deleted = set()
+        self.touches = []
+        self.lose_dispatch = 0
         self.opts = dict(DEFAULT_OPTS)
         self.fork = False
         import random
@@ -193,6 +205,9 @@ class Handler(BaseHTTPRequestHandler):
     # -- helpers -------------------------------------------------------
     def _send(self, code, obj, ctype='application/json'):
         body = obj if isinstance(obj, bytes) else json.dumps(obj).encode()
+        # Chromium gives an empty body, with no error, for a response over ~512 MB.
+        if STATE.opts.get('max_body') and len(body) > STATE.opts['max_body'] and code == 200:
+            body = b''
         self.send_response(code)
         self.send_header('Content-Type', ctype)
         self.send_header('Content-Length', str(len(body)))
@@ -250,12 +265,19 @@ class Handler(BaseHTTPRequestHandler):
                 STATE.maxresultrows = 1000
                 STATE.faults = {'error': 0, 'reset': 0, 'vanish': 0}
                 STATE.requests = []
+                STATE.touches = []
+                STATE.lose_dispatch = 0
+                STATE.api_calls = 0
+                STATE.outage_until = 0
+                STATE.outage_pending = False
             if 'job_cap' in q:
                 STATE.job_cap = int(q['job_cap']) or None
             if 'fail_results_once' in q:
                 STATE.fail_results_once = int(q['fail_results_once'])
             if 'maxresultrows' in q:
                 STATE.maxresultrows = int(q['maxresultrows'])
+            if 'lose_dispatch' in q:
+                STATE.lose_dispatch = int(q['lose_dispatch'])
             if q.get('drop_jobs'):
                 STATE.jobs.clear()
             if 'opts' in q:
@@ -264,7 +286,9 @@ class Handler(BaseHTTPRequestHandler):
                 STATE.rng = random.Random(STATE.opts['seed'])
             info = {'jobs': sorted(STATE.jobs), 'deleted': sorted(STATE.deleted), 'requests': len(STATE.requests),
                     'dispatches': sum(1 for r in STATE.requests if r[1] == 'search/jobs' and r[2].get('exec_mode') == 'normal'),
-                    'faults': STATE.faults}
+                    'faults': STATE.faults, 'touches': STATE.touches,
+                    'job_info': {sid: {'search': j.get('search'), 'custom': j.get('custom'), 'params': j.get('params')} for sid, j in STATE.jobs.items()},
+                    'searches': [r[2].get('search') for r in STATE.requests if r[1] == 'search/jobs' and r[0] == 'POST'][-200:]}
         self._send(200, info)
 
     def _static(self, name):
@@ -300,6 +324,19 @@ class Handler(BaseHTTPRequestHandler):
             o = STATE.opts
             chaos = self.command != 'DELETE' and not (rel == 'search/jobs' and p.get('exec_mode') == 'oneshot')
             roll = STATE.rng.random() if chaos else 1.0
+        if o.get('outage_after') and chaos:
+            with STATE.lock:
+                STATE.api_calls = getattr(STATE, 'api_calls', 0) + 1
+                if STATE.api_calls == o['outage_after']:
+                    STATE.outage_until = time.time() + o['outage_secs']
+                    STATE.outage_pending = True
+                down = time.time() < getattr(STATE, 'outage_until', 0)
+                if not down and getattr(STATE, 'outage_pending', False):
+                    STATE.outage_pending = False
+                    STATE.jobs.clear()   # a restarted search head has forgotten the jobs
+            if down:
+                STATE.faults['outage'] = STATE.faults.get('outage', 0) + 1
+                return self._send(503, b'<html><head><title>503 Service Temporarily Unavailable</title></head><body><center><h1>503 Service Temporarily Unavailable</h1></center></body></html>', 'text/html')
         if roll < o['reset_rate']:
             STATE.faults['reset'] += 1
             self.close_connection = True
@@ -307,11 +344,50 @@ class Handler(BaseHTTPRequestHandler):
             return
         if roll < o['reset_rate'] + o['error_rate']:
             STATE.faults['error'] += 1
+            if o.get('retry_after'):
+                body = json.dumps({'messages': [{'type': 'ERROR', 'text': 'injected fault'}]}).encode()
+                self.send_response(429)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Retry-After', str(o['retry_after']))
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                with STATE.lock:
+                    STATE.retry_after_from = time.time() + 0.3   # requests already on their way do not count
+                    STATE.retry_after_until = time.time() + o['retry_after']
+                return
             return self._err(503 if roll * 1000 % 2 < 1 else 429, 'injected fault')
+        if o.get('retry_after') and chaos and getattr(STATE, 'retry_after_from', 0) < time.time() < getattr(STATE, 'retry_after_until', 0) - 0.05:
+            STATE.faults['early'] = STATE.faults.get('early', 0) + 1   # the client came back before Retry-After
+        base = o['reset_rate'] + o['error_rate']
+        if roll < base + o.get('html_rate', 0):
+            STATE.faults['html'] = STATE.faults.get('html', 0) + 1
+            return self._send(200, b'<!DOCTYPE html><html><head><title>Sign in</title></head><body><form action="/saml/acs">Sign in to continue</form></body></html>', 'text/html')
+        if roll < base + o.get('html_rate', 0) + o.get('badjson_rate', 0):
+            STATE.faults['badjson'] = STATE.faults.get('badjson', 0) + 1
+            return self._send(200, b'{"preview":false,"init_offset":0,"fields":["_time","_raw"],"rows":[["2023-11-14T22:13:19.000+00:00","event 1699', 'application/json')
+        if rel == 'search/jobs' and self.command == 'POST' and p.get('exec_mode') != 'oneshot':
+            with STATE.lock:
+                busy = STATE.opts.get('busy_dispatches', 0) > 0
+                if busy:
+                    STATE.opts['busy_dispatches'] -= 1
+                    STATE.faults['busy'] = STATE.faults.get('busy', 0) + 1
+            if busy:
+                return self._err(503, 'Search not executed: The maximum number of concurrent historical searches on this instance has been reached., concurrency_category="historical", concurrency_context="user_instance-wide", current_concurrency=6, concurrency_limit=6')
         if rel == 'search/jobs' and self.command == 'POST':
             return self._create_job(p)
         if rel in ('search/v2/jobs/export', 'search/jobs/export') and self.command == 'POST':
             return self._export(p)
+        if rel == 'search/jobs' and self.command == 'GET':
+            with STATE.lock:
+                entries = [{'name': sid, 'content': {'sid': sid, 'custom': j.get('custom') or {}}} for sid, j in STATE.jobs.items()]
+            return self._send(200, {'entry': entries})
+        m = re.match(r'^search/jobs/([^/]+)/control$', rel)
+        if m and self.command == 'POST':
+            if m.group(1) not in STATE.jobs:
+                return self._err(404, 'Unknown sid.')
+            STATE.touches.append((m.group(1), p.get('action')))
+            return self._send(200, {'messages': []})
         m = re.match(r'^search/jobs/([^/]+)(/results)?$', rel)
         if m:
             sid = m.group(1)
@@ -334,7 +410,29 @@ class Handler(BaseHTTPRequestHandler):
             if 'addinfo' not in p.get('search', ''):
                 return self._err(400, 'mock only supports addinfo oneshots')
             return self._send(200, {'results': [{'info_min_time': '%.3f' % e, 'info_max_time': '%.3f' % l}]})
+        # The few bits of SPL the app appends to the user's search.
+        spl = re.sub(r'```.*?```', '', p.get('search', '')).strip()
+        custom = {k[len('custom.'):]: v for k, v in p.items() if k.startswith('custom.')}
+        table = None
+        m = re.search(r'\|\s*bin _time span=(\d+)s\s*\|\s*stats count by _time\s*\|\s*rename _time as t\s*\|\s*fields t count\s*$', spl)
+        if m:
+            span = int(m.group(1))
+            counts = {}
+            for t in event_times(e, l, STATE.opts):
+                b = (t[0] if isinstance(t, tuple) else t) // span * span
+                counts[b] = counts.get(b, 0) + 1
+            table = (['t', 'count'], [[str(b), str(c)] for b, c in sorted(counts.items())])
+        elif re.search(r'\|\s*stats count\s*$', spl):
+            table = (['count'], [[str(len(event_times(e, l, STATE.opts)))]])
+        if table:
+            with STATE.lock:
+                STATE.counter += 1
+                sid = 'mock.%d' % STATE.counter
+                STATE.jobs[sid] = {'times': table[1], 'table': table, 'polls': 0, 'finalized': False, 'search': p.get('search'), 'custom': custom}
+            return self._send(201, {'sid': sid})
         times = event_times(e, l, STATE.opts)
+        if re.search(r'\|\s*reverse\s*$', spl):
+            times = times[::-1]
         finalized = False
         max_count = int(p.get('max_count') or 10000)
         caps = [max_count] + ([STATE.job_cap] if STATE.job_cap else [])
@@ -348,12 +446,36 @@ class Handler(BaseHTTPRequestHandler):
         with STATE.lock:
             STATE.counter += 1
             sid = 'mock.%d' % STATE.counter
-            STATE.jobs[sid] = {'times': times, 'polls': 0, 'finalized': finalized, 'search': p.get('search')}
+            STATE.jobs[sid] = {'times': times, 'polls': 0, 'finalized': finalized, 'search': p.get('search'), 'custom': custom,
+                               'params': {k: v for k, v in p.items() if k != 'search'}}
+            lose = STATE.lose_dispatch > 0
+            if lose:
+                STATE.lose_dispatch -= 1
+        if lose:
+            # The job exists, but the client never hears about it.
+            self.close_connection = True
+            self.connection.shutdown(2)
+            return
         self._send(201, {'sid': sid})
 
     def _status(self, sid, job):
+        with STATE.lock:
+            gone = STATE.rng.random() < STATE.opts.get('status_vanish_rate', 0)
+            if gone:
+                STATE.faults['statusvanish'] = STATE.faults.get('statusvanish', 0) + 1
+                STATE.jobs.pop(sid, None)
+        if gone:
+            return self._err(404, 'Unknown sid.')
         job['polls'] += 1
         done = job['polls'] > STATE.opts['slow_polls']
+        if done and 'failed' not in job:
+            with STATE.lock:
+                job['failed'] = STATE.rng.random() < STATE.opts.get('job_fail_rate', 0)
+                if job['failed']:
+                    STATE.faults['jobfail'] = STATE.faults.get('jobfail', 0) + 1
+        if done and job.get('failed'):
+            return self._send(200, {'entry': [{'name': sid, 'content': {'sid': sid, 'dispatchState': 'FAILED', 'isDone': False, 'isFailed': True, 'isFinalized': False, 'resultCount': 0,
+                                                                         'messages': {'fatal': ['Search process did not exit cleanly, exit_code=-1, description="exited with signal 9".']}}}]})
         content = {
             'sid': sid,
             'dispatchState': 'DONE' if done else 'RUNNING',
@@ -383,6 +505,9 @@ class Handler(BaseHTTPRequestHandler):
         count = int(p.get('count', 100)) or STATE.maxresultrows
         count = min(count, STATE.maxresultrows)
         opts = STATE.opts
+        if job.get('table'):
+            fields, rows = job['table']
+            return self._send(200, {'preview': False, 'init_offset': offset, 'messages': [], 'fields': fields, 'rows': rows[offset:offset + count]})
         events = [make_event(t, opts) for t in job['times'][offset:offset + count]]
         del job
         wanted = p.get('f')

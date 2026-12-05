@@ -65,7 +65,7 @@ DENSITY=266 PAD=250 SLICE=15m JOB_CAP=300000 PAUSE_AT=0.5 SPLIT=1GB \
 
 ## Problems found and fixed
 
-1. **Long time ranges crashed the export.** The checkpoint stored the full slice list. A year in 1-minute slices made a 23M-character checkpoint, above the browser's localStorage quota (about 5M), so the first save threw. *Fix:* slices are generated lazily from a time grid, keeping only a small window plus split halves. The checkpoint is now constant-size (under 6K characters in every scenario), and file entries are stored compactly as `[rows, bytes]`. A failed checkpoint save now gives a warning instead of killing the export.
+1. **Long time ranges crashed the export.** The checkpoint stored the full slice list. A year in 1-minute slices made a 23M-character checkpoint, above the browser's localStorage quota (about 5M), so the first save threw. *Fix:* slices are generated lazily from a time grid, keeping only a small window plus split halves. The checkpoint no longer grows with the number of slices (under 7K characters in every scenario); it holds one short entry per finished file (rows, sizes and, since 1.4, its SHA-256). A failed checkpoint save now gives a warning instead of killing the export.
 2. **A vanished search job stopped the export.** A 404 from `/results` mid-slice (job TTL expired, deleted by an admin, search head restarted) failed the run and needed a manual Resume. *Fix:* the slice is re-dispatched automatically and continues from the same row (up to 3 times per slice), with a warning.
 3. **Jobs dispatched ahead were left running after an error or pause.** Their deletion was fire-and-forget. *Fix:* deletion is awaited (bounded to 5 s) before the error surfaces. **Discard** and starting a new export now also delete the job that was kept alive for resuming.
 4. **A stalled disk write hung the app forever**, still showing "searching", with no error. Found during the uncompressed volume run (see the note below). *Fix:* a 2-minute watchdog on every write and file close. A stall becomes a clear error, and the progress already saved stays resumable.
@@ -177,3 +177,83 @@ Measured first: with gzip switched off the 9.6M-row browser run is only about 10
 | The browser is asked to keep the checkpoint and remembered folder under storage pressure. | Not checked automatically. |
 
 AppInspect 4.4.0: 0 errors, 0 failures, 0 warnings (it had 2 warnings before: `app.conf` lacked an `[id]` stanza).
+
+## App 1.4.0: review items
+
+All of the following are covered by `tests/test_engine.mjs` (26 tests) and `tests/e2e_browser.mjs` unless noted. Against the mock only.
+
+| Change | How it was checked |
+|---|---|
+| Every job the app starts carries a tag; tagged leftovers are deleted at the end and on Discard. | The mock creates a job and drops the reply; the retry starts a second job; after the export no job is left. |
+| Row order is consistent: newest first (default, free) or oldest first (`\| reverse` per slice). | Sequence numbers strictly descending / ascending across slices and files, including after truncation splits and a pause/resume. |
+| The job of a paused export is kept alive while the page is open (touched every 10 minutes). | API call tested; the page timer is not. |
+| A log file per run is saved with the export. | Unit and browser tests. |
+| One "network is offline" message instead of one per request. | Seen in the browser test log; not asserted. |
+| SHA-256 and size of every file in the manifest. | Compared with Node's implementation for random data and chunking, and for every exported file. |
+| **Verify a folder**: missing files, wrong size, wrong checksum, leftovers. | Unit test with a flipped byte, a deleted file and a `.crswap` leftover; browser test before and after changing a file. |
+| Count check (optional): `\| stats count` per slice. | Runs once per slice, agrees, leaves no jobs behind. |
+| Automatic slice sizing (optional) from one counting search. | With a 200-row job cap, fixed 1 h slices need truncation splits; auto-sized slices need none and the export is exact. |
+| **Estimate**: rows, size, files, jobs, busiest period. | Rows exact, size within 5% of the real export. |
+| Raw-events format. | One `_raw` per line; clear error if the results have no `_raw`. |
+| Search mode option; searches tagged for the audit log; audit dashboard. | Parameters and search text checked against the mock. **The dashboard's query has never run on a real Splunk.** |
+| Form prefilled from a link; last settings remembered. | Browser test. |
+
+Cost of checksums in the 9.6M-row browser run: none measurable with gzip (93k rows/s); about 18% without gzip (88k vs 107k rows/s), because 3.3 GB instead of 223 MB is hashed. Verify read the 3.3 GB back in 20 s.
+
+115M-row run on 1.4.0 (newest-first order, checksums on, pause and resume): 17.7 min, 108,400 rows/s, every row present once, 41 files, 0 warnings; the app's own Verify then passed all 41 files. Worker memory: 39 MB live in the first quarter, 45 MB in the last.
+
+AppInspect 4.4.0 on 1.4.0: 0 errors, 0 failures, 0 warnings.
+
+## App 1.5.0: date and time pickers
+
+Earliest and Latest each have a date and time picker. A picked time is written into the text box as
+local time with its UTC offset and sent to Splunk as epoch seconds. Tested: unit test of the conversion
+under five time zones (including +12:45 and daylight saving zones); browser test in a Sydney-time browser
+that picks a two-hour range, exports it and checks the rows, the slice boundaries and the manifest;
+the full unit, CLI, browser and 14-scenario stress suites; AppInspect. Not tested on real Splunk or real Edge.
+
+## App 1.6.0: time zone choice and UTC equivalents
+
+The pickers have a time zone selector (this computer, UTC, or any named zone) and the form shows Earliest
+and Latest in UTC. Tested: unit test of zone conversion (Sydney, New York in winter and summer and across
+both daylight-saving changes, Kolkata, Chatham) run under four process time zones; browser test that
+switches zones, checks the UTC lines, exports a range picked in New York time from a Sydney-time browser
+and checks the manifest. Not tested on real Splunk or real Edge.
+
+## Limits (app 1.6.1)
+
+Each limit was pushed until something changed or broke. All against the mock server; browser runs in headless Chromium.
+
+| Limit | Tested up to | Result |
+|---|---|---|
+| Volume | 229,824,000 rows (10 days × 23M/day), 79.9 GB uncompressed, 80 files, with a pause and resume halfway | Exact: 0 missing, 0 duplicated; Verify passed. 37.1 min, 103,000 rows/s. Worker live heap 42 MB in the first quarter, 49 MB in the last. |
+| Files in one export | 80,000 | Works. With checksums the resume checkpoint outgrows the browser's localStorage at about 63,000 files (79 characters per file): the export warns, continues and finishes, but cannot be resumed after that point. Without checksums 80,000 files use 13% of the space. Saving the checkpoint also gets slow at this size (80,000 files: 575 s with checksums, 156 s without; 20,000 files: 38 s). Keep exports under about 50,000 files: use a larger split size. |
+| One event | 32 MB, 128 MB, 300 MB | Works. |
+| One event | 600 MB | Cannot work: a browser cannot hold a string over about 512 MB. Before 1.6.1 the export retried for 10 minutes and failed with a cryptic error. Now it stops in under a minute and says which row, and how to exclude the field. |
+| One page of results | over 512 MB (for example 50,000 rows averaging over 10 KB) | **Bug found and fixed.** Chromium returns an empty body with no error for a response this large. The app treated that as "no rows", warned, and skipped the rest of the slice. Now the page is requested again at half the size until it fits, the smaller size is kept for the rest of the run, and no rows are lost. |
+| Columns | 5,000 and 30,000 | Works (30,000 columns × 60 rows took 176 s). |
+| Changing field names | 20,000 different names over 21,600 rows | Works, exact (24 files). |
+| Parallelism | 32 jobs, 16 requests in flight | Works. |
+| One job, no slicing | 2,000,000 rows | Works, 16 s. |
+| Slices | 10,080 one-minute slices (7 days), nearly all empty | Works, 39 searches/s against the mock. On real Splunk each search costs far more: avoid slices much smaller than the data needs. 525,600 slices (1 year) is covered by the existing checkpoint test. |
+| Time zones | all 418 zones, 4.1 million conversions, 1,031 clock changes checked to the minute | 0 failures. A time typed inside a spring-forward gap is moved forward by the size of the gap; a time that occurs twice (clocks going back) resolves to one of the two, and the UTC line shows which. |
+| Dates | 1970, 2038, 9999, 29 February, UTC+14, UTC-12, 45- and 30-minute offsets, 21 kinds of non-date text | Correct; non-dates are passed to Splunk unchanged. |
+
+Also found: time-zone conversion rebuilt a formatter on every call, which made the all-zones test take more than 10 minutes. With one formatter kept per zone a conversion takes 0.007 ms and the test takes 48 s.
+
+Reproduce: `node tests/stress/limits_time.mjs`, `LIMITS=1 node tests/stress/stress_engine.mjs` (about 20 minutes), and
+`DENSITY=266 PAD=250 SLICE=15m JOB_CAP=300000 PAUSE_AT=0.5 SPLIT=1GB node tests/stress/volume_browser.mjs 229824000 csv 1`.
+
+## Stress iterations (app 1.7.0)
+
+Five iterations of new fault scenarios, each followed by fixes: bad answers with status 200, the concurrent
+search limit, failed and vanishing jobs, `Retry-After`, load balancer outages, a full disk, and the cost of the
+resume checkpoint. What was found and fixed is listed in [FIXES.md](../FIXES.md). The engine stress suite now
+has 22 scenarios (all pass on 5 seeds). With the checkpoint stored in blocks, 80,000 files take 19.5 s instead
+of 575 s.
+
+### Not implemented, on purpose
+
+- **Requesting CSV from Splunk and streaming it to disk.** Splitting files, dropping internal fields and keeping headers stable all depend on the exact CSV Splunk returns (multivalue columns, quoting), which the mock would only imitate. The browser is also not the limit in these tests. This needs a real stack first.
+- **Parallel slice downloads into per-slice files.** Jobs already run ahead in parallel and three result pages download at once, so the remaining gain is small and it would change the output layout.
+- **A custom capability.** A check made in the browser can be bypassed, so it would look like a control without being one. Use the view's read permission (see the README).

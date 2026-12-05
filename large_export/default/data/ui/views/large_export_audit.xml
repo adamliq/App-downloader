@@ -1,0 +1,54 @@
+<dashboard version="1.1" hideEdit="true">
+  <label>Large Export audit</label>
+  <description>Who exported what. Built from the audit log: every search the Large Export app runs carries a large_export:&lt;id&gt; comment (unless the user unticked "Tag the searches"). Needs read access to the _audit index.</description>
+  <fieldset submitButton="false" autoRun="true">
+    <input type="time" token="range">
+      <label>Time range</label>
+      <default>
+        <earliest>-7d@d</earliest>
+        <latest>now</latest>
+      </default>
+    </input>
+  </fieldset>
+  <row>
+    <panel>
+      <title>Exports</title>
+      <table>
+        <search>
+          <query><![CDATA[index=_audit action=search info=granted "large_export:"
+| rex field=search "```large_export:(?<export_id>[a-z0-9]+)```"
+| where isnotnull(export_id)
+| eval spl=replace(search, "^'|'$", "")
+| eval spl=replace(spl, "\s*(\|\s*reverse\s*)?```large_export:[a-z0-9]+```.*$", "")
+| eval spl=replace(spl, "\s*\|\s*(stats count|bin _time span=\d+s \| stats count by _time \| rename _time as t \| fields t count)$", "")
+| stats earliest(_time) as started latest(_time) as last_search count as searches first(spl) as search by user export_id
+| eval duration=tostring(last_search-started, "duration")
+| sort - started
+| fieldformat started=strftime(started, "%Y-%m-%d %H:%M:%S")
+| fields started user export_id searches duration search]]></query>
+          <earliest>$range.earliest$</earliest>
+          <latest>$range.latest$</latest>
+        </search>
+        <option name="count">20</option>
+        <option name="drilldown">none</option>
+      </table>
+    </panel>
+  </row>
+  <row>
+    <panel>
+      <title>Export searches per user per day</title>
+      <chart>
+        <search>
+          <query><![CDATA[index=_audit action=search info=granted "large_export:"
+| rex field=search "```large_export:(?<export_id>[a-z0-9]+)```"
+| where isnotnull(export_id)
+| timechart span=1d dc(export_id) as exports by user]]></query>
+          <earliest>$range.earliest$</earliest>
+          <latest>$range.latest$</latest>
+        </search>
+        <option name="charting.chart">column</option>
+        <option name="charting.chart.stackMode">stacked</option>
+      </chart>
+    </panel>
+  </row>
+</dashboard>

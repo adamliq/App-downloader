@@ -345,3 +345,345 @@ test('wide rows reduce the number of result pages in flight; progress carries an
   assert.equal(LX.formatDuration(600), '10 min');
   assert.equal(LX.formatDuration(2 * 3600 + 5 * 60), '2h 05m');
 });
+
+// ---------------------------------------------------------------- 1.4 features
+import { createHash, randomBytes } from 'node:crypto';
+
+function memDir(files) {
+  return {
+    list: async () => Object.keys(files).map((name) => ({ name, size: files[name].length })),
+    read: async (name) => {
+      let sent = false;
+      return { read: async () => (sent ? { done: true } : ((sent = true), { done: false, value: files[name] })) };
+    }
+  };
+}
+
+const seqsOf = (sink, prefix) => readParts(sink.files, prefix).flatMap((p) => parseCsv(p.text)).map((r) => Number(r.seq));
+
+test('SHA-256 matches a reference implementation for any chunking', () => {
+  for (let t = 0; t < 200; t++) {
+    const data = randomBytes(Math.floor(Math.random() * 3000));
+    const h = new LX.Sha256();
+    for (let i = 0; i < data.length;) { const k = 1 + Math.floor(Math.random() * 150); h.update(data.subarray(i, i + k)); i += k; }
+    assert.equal(h.hex(), createHash('sha256').update(data).digest('hex'));
+  }
+});
+
+test('manifest checksums match the files; verify finds tampering, missing and leftover files', async () => {
+  await mock({ reset: 1 });
+  const sink = LX.memorySinkFactory();
+  const m = await LX.runExport({ api: api(), sinkFactory: sink, log: quiet, writeLog: true, config: { search: 'index=main', earliest: '-3h', sliceSec: 3600, maxRows: 400, prefix: 'v1' } });
+  assert.equal(m.parts.length, 3);
+  for (const p of m.parts) {
+    assert.equal(p.sha256, createHash('sha256').update(sink.files[p.file]).digest('hex'));
+    assert.equal(p.bytes, sink.files[p.file].length);
+  }
+  const logName = Object.keys(sink.files).find((n) => /^v1_log_\d{8}_\d{6}\.txt$/.test(n));
+  assert.ok(logName, 'log file written');
+  assert.match(Buffer.from(sink.files[logName]).toString(), /INFO Done: 1,080 rows/);
+
+  let r = await LX.verifyExport(memDir(sink.files));
+  assert.deepEqual([r.ok, r.files, r.rows, r.problems, r.extras], [true, 3, 1080, [], []]);
+
+  const bad = { ...sink.files };
+  const flipped = Uint8Array.from(bad['v1_part00002.csv.gz']);
+  flipped[flipped.length >> 1] ^= 1;
+  bad['v1_part00002.csv.gz'] = flipped;
+  delete bad['v1_part00003.csv.gz'];
+  bad['v1_part00009.csv.gz.crswap'] = new Uint8Array(3);
+  r = await LX.verifyExport(memDir(bad));
+  assert.equal(r.ok, false);
+  assert.equal(r.problems.length, 2);
+  assert.match(r.problems.join('\n'), /part00002.*SHA-256 mismatch/);
+  assert.match(r.problems.join('\n'), /part00003.*missing/);
+  assert.deepEqual(r.extras, ['v1_part00009.csv.gz.crswap']);
+
+  r = await LX.verifyExport(memDir({ 'x.txt': new Uint8Array(1) }));
+  assert.match(r.problems[0], /No manifest/);
+});
+
+test('row order: newest first and oldest first are consistent across slices and files', async () => {
+  await mock({ reset: 1 });
+  for (const [order, sign] of [['newest', -1], ['oldest', 1]]) {
+    const sink = LX.memorySinkFactory();
+    const m = await LX.runExport({ api: api(), sinkFactory: sink, log: quiet, config: { search: 'index=main', earliest: '-5h', sliceSec: 3600, parallel: 3, maxRows: 700, order, prefix: 'o' + order } });
+    assert.equal(m.rows, 1800);
+    assert.equal(m.order, order);
+    const seqs = seqsOf(sink, 'o' + order);
+    assert.equal(new Set(seqs).size, 1800);
+    for (let i = 1; i < seqs.length; i++) assert.equal(Math.sign(seqs[i] - seqs[i - 1]), sign, order + ' at row ' + i);
+  }
+});
+
+test('newest-first order survives truncation splits and a pause/resume', async () => {
+  await mock({ reset: 1, job_cap: 100 });
+  const sink = LX.memorySinkFactory();
+  const cps = LX.memoryCheckpoints();
+  const ctl = new AbortController();
+  const a = api();
+  const real = a.fetchPage.bind(a);
+  let calls = 0;
+  a.fetchPage = async (...args) => { if (++calls === 4) ctl.abort(); return real(...args); };
+  const cfg = { search: 'index=main', earliest: '-2h', sliceSec: 3600, pageSize: 40, maxRows: 150, prefix: 'os' };
+  await assert.rejects(LX.runExport({ api: a, sinkFactory: sink, checkpoints: cps, signal: ctl.signal, log: quiet, config: cfg }), { name: 'AbortError' });
+  const m = await LX.runExport({ api: api(), sinkFactory: sink, checkpoints: cps, resumeFrom: cps.load(), log: quiet });
+  assert.equal(m.rows, 720);
+  const seqs = seqsOf(sink, 'os');
+  assert.equal(new Set(seqs).size, 720);
+  for (let i = 1; i < seqs.length; i++) assert.ok(seqs[i] < seqs[i - 1]);
+  await mock({ job_cap: 0 });
+});
+
+test('jobs are tagged; a job whose dispatch response was lost is cleaned up at the end', async () => {
+  await mock({ reset: 1, drop_jobs: 1, lose_dispatch: 1 });
+  const a = api();
+  a.retryDelayMs = 1;
+  const logs = [];
+  const m = await LX.runExport({ api: a, sinkFactory: LX.memorySinkFactory(), retryDelayMs: 1, log: (l, msg) => logs.push(msg), config: { search: 'index=main', earliest: '-2h', sliceSec: 3600, searchMode: 'fast', prefix: 'tag' } });
+  assert.equal(m.rows, 720);
+  assert.match(m.exportId, /^[a-z0-9]{12}$/);
+  assert.ok(logs.some((x) => /Removed 1 leftover search job/.test(x)), logs.join('\n'));
+  const st = await mock();
+  assert.deepEqual(st.jobs, [], 'no jobs left behind');
+  const searches = st.searches.filter((x) => x && !/addinfo/.test(x));
+  assert.ok(searches.length >= 3);
+  for (const x of searches) assert.ok(x.endsWith(' ```large_export:' + m.exportId + '```'), x);
+});
+
+test('the search is left alone when tagging is off; search mode is passed on', async () => {
+  await mock({ reset: 1, drop_jobs: 1 });
+  const seen = [];
+  const a = api();
+  const dispatch = a.dispatch.bind(a);
+  a.dispatch = (o, s) => { seen.push(o); return dispatch(o, s); };
+  await LX.runExport({ api: a, sinkFactory: LX.memorySinkFactory(), log: quiet, config: { search: 'index=main', earliest: '-1h', sliceSec: 0, auditTag: false, order: 'oldest', searchMode: 'verbose', prefix: 'nt' } });
+  assert.equal(seen[0].search, 'search index=main | reverse');
+  assert.equal(seen[0].searchMode, 'verbose');
+});
+
+test('planBoundaries cuts slices of about the target size and isolates dense buckets', () => {
+  const b = LX.planBoundaries(0, 600, [[0, 50], [60, 50], [120, 50], [180, 500], [240, 10], [300, 10], [540, 10]], 60, 100);
+  assert.deepEqual(b, [0, 120, 180, 240, 600]);
+  assert.deepEqual(LX.planBoundaries(5, 95, [], 60, 100), [5, 95]);
+  assert.deepEqual(LX.planBoundaries(30, 200, [[0, 500]], 60, 100), [30, 60, 200]);
+});
+
+test('automatic slice sizing: exact, and no truncation splits where fixed slices would need them', async () => {
+  await mock({ reset: 1, job_cap: 200 });
+  const run = async (extra, prefix) => {
+    const sink = LX.memorySinkFactory();
+    const logs = [];
+    const m = await LX.runExport({ api: api(), sinkFactory: sink, log: (l, msg) => logs.push(msg), config: { search: 'index=main', earliest: '-4h', sliceSec: 3600, prefix, ...extra } });
+    return { m, logs, seqs: seqsOf(sink, prefix) };
+  };
+  const fixed = await run({}, 'fx');
+  assert.ok(fixed.logs.some((x) => /splitting it in two/.test(x)), 'baseline: 360 rows per hour against a 200-row cap must split');
+  const auto = await run({ autoSlice: true, targetRows: 150 }, 'au');
+  assert.equal(auto.m.rows, 1440);
+  assert.equal(new Set(auto.seqs).size, 1440);
+  assert.equal(auto.logs.some((x) => /splitting it in two/.test(x)), false, auto.logs.join('\n'));
+  assert.equal(auto.m.planned.rows, 1440);
+  assert.ok(auto.m.slices >= 10 && auto.m.slices <= 13, 'slices: ' + auto.m.slices);
+  assert.deepEqual((await mock({ job_cap: 0 })).jobs, []);
+});
+
+test('count check runs once per slice and agrees; estimate predicts the export', async () => {
+  await mock({ reset: 1, drop_jobs: 1 });
+  const cfg = { search: 'index=main', earliest: '-3h', sliceSec: 3600, gzip: false, prefix: 'cc' };
+  const est = await LX.estimateExport({ api: api(), config: cfg, log: quiet });
+  const sink = LX.memorySinkFactory();
+  const m = await LX.runExport({ api: api(), sinkFactory: sink, log: quiet, config: { ...cfg, countCheck: true } });
+  assert.deepEqual(m.countCheck, { run: 3, mismatches: 0 });
+  assert.equal(m.warningCount, 0);
+  assert.equal(est.rows, m.rows);
+  assert.equal(est.slices, 3);
+  assert.equal(est.maxBucket, 6);
+  assert.ok(Math.abs(est.bytes - m.bytes_uncompressed) / m.bytes_uncompressed < 0.05, est.bytes + ' vs ' + m.bytes_uncompressed);
+  assert.deepEqual((await mock()).jobs, []);
+});
+
+test('raw format writes _raw only, and says so when _raw is missing', async () => {
+  await mock({ reset: 1 });
+  const sink = LX.memorySinkFactory();
+  const m = await LX.runExport({ api: api(), sinkFactory: sink, log: quiet, config: { search: 'index=main', earliest: '-1h', sliceSec: 0, format: 'raw', gzip: false, prefix: 'raw' } });
+  assert.equal(m.rows, 360);
+  const lines = Buffer.from(sink.files['raw_part00001.txt']).toString().trimEnd().split('\n');
+  assert.equal(lines.length, 360);
+  for (const l of lines) assert.match(l, /^event \d+ status=20\d msg="hello, "world""$/);
+  await assert.rejects(LX.runExport({ api: api(), sinkFactory: LX.memorySinkFactory(), log: quiet, config: { search: 'index=main', earliest: '-1h', sliceSec: 0, format: 'raw', fieldList: ['host'], prefix: 'raw2' } }), /needs the _raw field/);
+});
+
+test('touching a job reaches Splunk', async () => {
+  await mock({ reset: 1, drop_jobs: 1 });
+  const a = api();
+  const sid = await a.dispatch({ search: 'search index=main', earliest: 1699990000, latest: 1699993600 });
+  await a.touchJob(sid);
+  assert.deepEqual((await mock()).touches, [[sid, 'touch']]);
+  await a.deleteJob(sid);
+});
+
+test('picked dates become epoch seconds; relative times and epochs pass through', () => {
+  // Runs in whatever TZ the process has; the suite is also run under several TZ values.
+  const local = new Date(2026, 11, 4, 9, 30, 0);
+  assert.equal(LX.toSplunkTime('2026-12-04T09:30'), (local.getTime() / 1000).toFixed(3));
+  assert.equal(LX.toSplunkTime('2026-12-04 09:30:00'), (local.getTime() / 1000).toFixed(3));
+  assert.equal(LX.toSplunkTime(' 2026-12-04 '), (new Date(2026, 11, 4).getTime() / 1000).toFixed(3));
+  assert.equal(LX.toSplunkTime('2026-12-04T09:30:00+11:00'), '1796337000.000');
+  assert.equal(LX.toSplunkTime('2026-12-03T22:30:00Z'), '1796337000.000');
+  assert.equal(LX.toSplunkTime('2026-12-03T17:30:00.250-0500'), '1796337000.250');
+  for (const rel of ['-24h@h', 'now', '@d', '-7d@d+2h', '1700000000', '1700000000.5', '', '12/04/2026:09:30:00', '2026-02-31', '2026-13-01T00:00']) {
+    assert.equal(LX.toSplunkTime(rel), rel);
+  }
+  // localIso round-trips, including across daylight-saving changes of the local zone.
+  for (const d of [local, new Date(2026, 2, 8, 2, 30), new Date(2026, 3, 5, 2, 30), new Date(2026, 9, 4, 2, 30), new Date(2026, 10, 1, 1, 30), new Date(2024, 1, 29, 23, 59, 59)]) {
+    const iso = LX.localIso(d);
+    assert.match(iso, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d\d:\d\d$/);
+    assert.equal(LX.parseAbsoluteTime(iso).getTime(), d.getTime(), iso);
+  }
+});
+
+test('picked dates in a chosen time zone, and their UTC equivalents', () => {
+  // The same answers whatever the TZ of this process.
+  assert.equal(LX.toSplunkTime('2026-12-04T09:30', 'Australia/Sydney'), '1796337000.000');
+  assert.equal(LX.toSplunkTime('2026-12-03T22:30', 'UTC'), '1796337000.000');
+  assert.equal(LX.toSplunkTime('2026-12-03 17:30', 'America/New_York'), '1796337000.000');
+  assert.equal(LX.toSplunkTime('2026-07-01T12:00', 'America/New_York'), (Date.UTC(2026, 6, 1, 16) / 1000).toFixed(3)); // daylight time
+  assert.equal(LX.toSplunkTime('2026-12-04T11:15', 'Pacific/Chatham'), (Date.UTC(2026, 11, 3, 21, 30) / 1000).toFixed(3)); // +13:45
+  assert.equal(LX.toSplunkTime('2026-12-04T04:00', 'Asia/Kolkata'), (Date.UTC(2026, 11, 3, 22, 30) / 1000).toFixed(3));
+  // An explicit offset wins over the chosen zone; relative times pass through; bad dates are left alone.
+  assert.equal(LX.toSplunkTime('2026-12-04T09:30:00+11:00', 'America/New_York'), '1796337000.000');
+  assert.equal(LX.toSplunkTime('-7d@d', 'UTC'), '-7d@d');
+  assert.equal(LX.toSplunkTime('2026-02-31', 'UTC'), '2026-02-31');
+  const d = new Date(1796337000000);
+  assert.equal(LX.zonedIso(d, 'Australia/Sydney'), '2026-12-04T09:30:00+11:00');
+  assert.equal(LX.zonedIso(d, 'America/New_York'), '2026-12-03T17:30:00-05:00');
+  assert.equal(LX.zonedIso(d, 'UTC'), '2026-12-03T22:30:00+00:00');
+  assert.equal(LX.zonedIso(d, ''), LX.localIso(d));
+  assert.equal(LX.utcText(d), '2026-12-03 22:30:00 UTC');
+  assert.equal(LX.zoneOffsetMinutes(new Date(Date.UTC(2026, 6, 1)), 'Australia/Sydney'), 600);
+  // Round trip across both New York daylight-saving changes of 2026, every 30 minutes.
+  for (const start of [Date.UTC(2026, 2, 8, 4), Date.UTC(2026, 10, 1, 3)]) {
+    for (let i = 0; i < 12; i++) {
+      const t = new Date(start + i * 1800000);
+      assert.equal(LX.parseAbsoluteTime(LX.zonedIso(t, 'America/New_York'), 'UTC').getTime(), t.getTime());
+    }
+  }
+  // A wall time just after the spring-forward gap resolves to the right instant.
+  assert.equal(LX.toSplunkTime('2026-03-08T03:30', 'America/New_York'), (Date.UTC(2026, 2, 8, 7, 30) / 1000).toFixed(3));
+});
+
+test('a results page too large to read is fetched again in smaller pieces', async () => {
+  // Chromium returns an empty body (no error) above ~512 MB; here anything over 10 rows is "too large".
+  const asked = [];
+  const api = new LX.SplunkWebApi({
+    base: '', app: 'search', document: { cookie: '' },
+    fetch: async (url) => {
+      const q = new URL('http://x' + url).searchParams;
+      const offset = Number(q.get('offset')), count = Number(q.get('count'));
+      asked.push(count);
+      const body = count > 10 ? '' : JSON.stringify({ fields: ['n'], rows: Array.from({ length: count }, (_, i) => [String(offset + i)]) });
+      return { ok: true, status: 200, text: async () => body };
+    }
+  });
+  const page = await api.fetchPage('sid1', 0, 100, null);
+  assert.deepEqual(asked, [100, 50, 25, 12, 6]);
+  assert.equal(page.rows.length, 6);
+  assert.equal(api.maxPage, 6);
+  // Later requests start at the reduced size instead of failing again.
+  asked.length = 0;
+  assert.equal((await api.fetchPage('sid1', 6, 100, null)).rows[0][0], '6');
+  assert.deepEqual(asked, [6]);
+  // A body the runtime refuses to build as a string (Node, Firefox) is handled the same way.
+  const api2 = new LX.SplunkWebApi({
+    base: '', app: 'search', document: { cookie: '' },
+    fetch: async (url) => {
+      const count = Number(new URL('http://x' + url).searchParams.get('count'));
+      return { ok: true, status: 200, text: async () => { if (count > 1) throw new RangeError('Invalid string length'); throw new RangeError('Invalid string length'); } };
+    }
+  });
+  await assert.rejects(api2.fetchPage('sid2', 0, 8, null), (e) => /One event is too large/.test(e.message) && e.retryable === false);
+});
+
+test('the checkpoint is stored in blocks: round trip, cheap saves, interrupted save, clear', () => {
+  const m = new Map();
+  let writes = [];
+  const storage = {
+    get length() { return m.size; }, key: (i) => [...m.keys()][i] ?? null,
+    getItem: (k) => (m.has(k) ? m.get(k) : null),
+    setItem: (k, v) => { if (storage.failOn && storage.failOn(k)) throw new Error('quota'); writes.push(k); m.set(k, String(v)); },
+    removeItem: (k) => { m.delete(k); }
+  };
+  const cps = LX.localStorageCheckpoints(storage);
+  assert.equal(cps.load(), null);
+  const state = { version: 2, exportId: 'e1', startedAt: 't', resume: { offset: 0, sid: null }, parts: [] };
+  for (let i = 0; i < 1234; i++) {
+    state.parts.push([i, i * 10, i * 3, 'sha' + i]);
+    state.resume = { offset: i, sid: 's' + i };
+    writes = [];
+    cps.save(state);
+    // One block and the head per save, however many files there are.
+    assert.equal(writes.length, 2, 'save ' + i);
+  }
+  assert.deepEqual(cps.load(), state);
+  // A new page (new store object) reads the same thing and keeps going.
+  const cps2 = LX.localStorageCheckpoints(storage);
+  assert.deepEqual(cps2.load(), state);
+  state.parts.push([1234, 1, 1, 'x']);
+  cps2.save(state);
+  assert.deepEqual(cps.load(), state);
+  // A save cut short after the block but before the head: the previous checkpoint is still what loads.
+  const before = JSON.parse(JSON.stringify(state));
+  state.parts.push([1235, 1, 1, 'y']);
+  storage.failOn = (k) => !/:parts:/.test(k);
+  assert.throws(() => cps2.save(state));
+  storage.failOn = null;
+  assert.deepEqual(cps2.load(), before);
+  // Fewer files (a resume that starts again from an earlier point) drops the extra blocks.
+  state.parts.length = 300;
+  cps2.save(state);
+  assert.deepEqual(cps2.load(), state);
+  assert.equal([...m.keys()].filter((k) => /:parts:/.test(k)).length, 1);
+  // A different export replaces everything; clear removes everything.
+  const other = { version: 2, exportId: 'e2', startedAt: 't2', parts: [[1, 2, 3, 'z']] };
+  cps2.save(other);
+  assert.deepEqual(cps2.load(), other);
+  cps2.clear();
+  assert.equal(m.size, 0);
+  assert.equal(cps2.load(), null);
+  // A checkpoint written by 1.6.1 or earlier (one key, parts inside) still loads.
+  m.set('large_export:checkpoint:v2', JSON.stringify(other));
+  assert.deepEqual(LX.localStorageCheckpoints(storage).load(), other);
+});
+
+test('retry: concurrent-search limit and outages are waited out; Retry-After is honoured', async () => {
+  const mk = (seq) => {
+    let i = 0;
+    return new LX.SplunkWebApi({ base: '', app: 'search', document: { cookie: '' }, fetch: async () => {
+      const r = seq[Math.min(i++, seq.length - 1)];
+      return { ok: r.status < 300, status: r.status, headers: { get: (h) => (h === 'Retry-After' ? r.retryAfter : null) }, text: async () => r.body };
+    } });
+  };
+  const busy = { status: 503, body: JSON.stringify({ messages: [{ type: 'ERROR', text: 'Search not executed: The maximum number of concurrent historical searches on this instance has been reached.' }] }) };
+  const lb = { status: 503, body: '<html><body><h1>503 Service Temporarily Unavailable</h1></body></html>' };
+  const ok = { status: 201, body: '{"sid":"s1"}' };
+  const logs = [];
+  const rOpts = { baseDelay: 1, log: (l, m) => logs.push(m) };
+  // 7 refusals, and 7 load balancer pages, are more than the 5 tries a plain error gets.
+  const api = mk([...Array(7).fill(busy), ok]);
+  assert.equal(await LX.retry(() => api.dispatch({ search: 'search x' }), rOpts), 's1');
+  const apiLb = mk([...Array(7).fill(lb), ok]);
+  assert.equal(await LX.retry(() => apiLb.dispatch({ search: 'search x' }), rOpts), 's1');
+  assert.equal(logs.filter((m) => /concurrent search limit/.test(m)).length, 1, 'said once');
+  assert.ok(logs.some((m) => /503 Service Temporarily Unavailable/.test(m) && !/</.test(m)), 'HTML is stripped from the message');
+  // A page instead of JSON with status 200 is an error, not "no data".
+  const api2 = mk([{ status: 200, body: '<html>Sign in</html>' }]);
+  await assert.rejects(LX.retry(() => api2.getJob('s1'), { baseDelay: 1, tries: 2 }), /web page instead of data/);
+  const api3 = mk([{ status: 200, body: '{"rows":[["a' }, { status: 200, body: '{"fields":["a"],"rows":[["1"]]}' }]);
+  assert.deepEqual((await LX.retry(() => api3.fetchPage('s1', 0, 10), { baseDelay: 1 })).rows, [['1']]);
+  // Retry-After: the next request (any request) waits.
+  const api4 = mk([{ status: 429, body: '{"messages":[{"type":"ERROR","text":"slow down"}]}', retryAfter: '1' }, ok]);
+  const t0 = Date.now();
+  assert.equal(await LX.retry(() => api4.dispatch({ search: 'search x' }), { baseDelay: 1 }), 's1');
+  assert.ok(Date.now() - t0 >= 950, 'waited ' + (Date.now() - t0) + ' ms');
+});

@@ -1,4 +1,5 @@
 <nav search_view="search">
   <view name="large_export" default="true" />
+  <view name="large_export_audit" />
   <view name="search" />
 </nav>

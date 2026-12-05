@@ -1,0 +1,67 @@
+# Fixes from stress testing
+
+Each stress-test iteration added new fault scenarios, ran them, and fixed what broke.
+All testing is against `tests/mock_splunkd.py` (the engine under Node, the dashboard in headless
+Chromium). Nothing here has been run against a real Splunk or real Edge.
+
+Reproduce a scenario: `SEED=1 node tests/stress/stress_engine.mjs <scenario>`.
+Results and measurements are in [docs/STRESS_TEST.md](docs/STRESS_TEST.md).
+
+## Iteration 0 — limits (app 1.6.1)
+
+| # | Found | Effect before | Fix | Test |
+|---|---|---|---|---|
+| 0.1 | Chromium returns an empty body, with no error, for a response over about 512 MB (for example 50,000 rows averaging over 10 KB). | The app read it as "no rows", warned, and skipped the rest of the slice: rows lost. | The page is requested again at half the size until it fits; the smaller size is kept for the rest of the run. | `limit-page-too-big`, unit test |
+| 0.2 | A single event over about 500 MB cannot be held by a browser. | Retried for 10 minutes, then a cryptic "Cannot create a string longer than…" error. | Stops in under a minute and names the row and how to exclude the field. | `limit-row-600mb` |
+| 0.3 | Time-zone conversion built a new formatter on every call. | The all-zones test took more than 10 minutes. | One formatter kept per zone: 0.007 ms per conversion. | `tests/stress/limits_time.mjs` |
+
+## Iteration 1 — bad answers from Splunk or what sits in front of it (app 1.7.0)
+
+| # | Found | Effect before | Fix | Test |
+|---|---|---|---|---|
+| 1.1 | A call answered 200 with an HTML page (single sign-on page after the session ends, proxy error page). | Read as "no data". On a results call: warning, rest of the slice skipped (1,200 of 7,200 rows lost in the test). On other calls: confusing errors such as "Dispatch returned no sid". | A 200 that is not JSON is an error and is retried. If it persists the message says the sign-in has probably ended and to sign in again and Resume. | `sso-html-pages`, unit test |
+| 1.2 | A 200 answer with cut-off JSON. | Same as 1.1: rows skipped with only a warning. | Same: treated as an error and retried. | `cut-off-json`, unit test |
+| 1.3 | Splunk refuses a search because the concurrent search limit is reached (HTTP 503 "maximum number of concurrent historical searches"). | Five tries in about 15 seconds, then the export stopped. Common on a busy search head. | Recognised and waited out for up to 30 minutes, with one log line; the export continues by itself. | `search-quota-busy`, unit test |
+| 1.4 | A search job ends FAILED (search process died). | The export stopped; the user had to press Resume. | The slice is run again, up to 5 attempts, before stopping. | `failed-jobs` |
+| 1.5 | `Retry-After` on 429/503 answers was ignored. | The app came back sooner than asked, and kept its other requests going. | The wait is honoured (capped at 5 minutes) and every request of the export stays away until then. | `retry-after`, unit test |
+
+## Iteration 2 — outages, vanishing jobs, full disk (app 1.7.0)
+
+| # | Found | Effect before | Fix | Test |
+|---|---|---|---|---|
+| 2.1 | Splunk unreachable behind its load balancer for a few seconds or minutes (502/503/504 pages), for example during a rolling restart. | Five tries in about 15 seconds, then the export stopped. | Gateway errors without a Splunk message are waited out like a lost connection (up to 10 minutes). | `outage-restart`, unit test |
+| 2.2 | Error messages contained the raw HTML of the error page. | Unreadable log lines. | HTML is stripped from error text. | unit test |
+| 2.3 | A job disappears while the app is still waiting for it (search head restarted, job deleted). | HTTP 404 stopped the export. (A job disappearing during download was already handled.) | The slice is run again, up to 5 attempts. | `status-vanish`, `outage-restart` |
+| 2.4 | The disk fills up, or the browser's storage limit is reached. | Bare browser error: "The operation failed because it would cause the application to exceed its storage quota." | Message says the disk is full, to free space or choose another drive, and that Resume continues with the saved files. Resume was already exact. | `disk-full` |
+
+## Iteration 3 — checkpoint cost (app 1.7.0)
+
+| # | Found | Effect before | Fix | Test |
+|---|---|---|---|---|
+| 3.1 | The resume checkpoint (which lists every finished file) was rewritten in full after every file. | Cost grew with the square of the file count: 20,000 files took 38 s, 80,000 files 575 s (measured while another test was running). | Files are stored in blocks of 500 under their own keys; a save rewrites one block and a small head. 20,000 files: 4.5 s. 80,000 files: 19.5 s. Checkpoints written by earlier versions still load. | `limit-files-20k`, `limit-files-80k`, unit test |
+| 3.2 | Once browser storage was full the app tried, and failed, to save the checkpoint after every file. | Wasted time for the rest of the export. | After the first failure (which is logged as a warning) it stops trying. | `limit-files-80k` |
+
+## Iteration 4 — the same faults through the real dashboard
+
+Sign-in pages, cut-off answers, the concurrent search limit, failed jobs and a 3-second outage, all in one
+export run from the dashboard in headless Chromium (`tests/e2e_browser.mjs`, section 10). Result: 1,440 of
+1,440 rows, Verify passed. No new problems found. A 9.6M-row browser run after all the changes ran at
+90,000 rows/s, the same as before.
+
+## Iteration 5 — the same faults against the command-line exporter
+
+New scenario `bad-weather` in `tests/stress/stress_cli.py`: sign-in pages and cut-off JSON with status 200,
+and a 3-second outage. Result: 21,600 of 21,600 rows. The CLI already retried each of these per slice, so
+nothing needed fixing. All 9 CLI stress scenarios pass.
+
+## Regression after all fixes
+
+- Engine stress: 22 scenarios × 5 seeds, all pass (14 earlier scenarios plus the 8 added here).
+- Unit tests: 31 pass. CLI unit tests: 12 pass. Browser tests: all 10 sections pass.
+- AppInspect on the 1.7.0 package: no errors, failures or warnings.
+
+## Known limits, not fixed
+
+- With checksums on, the checkpoint outgrows browser storage (about 5 million characters) at about 63,000 files. The export still finishes, but cannot be resumed past that point. Use a larger split size.
+- A single event over about 500 MB cannot be exported through a browser.
+- Five failed or vanished jobs in a row for the same slice stop the export; Resume continues from the last saved file.
