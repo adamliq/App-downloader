@@ -353,14 +353,16 @@ SCENARIOS = {'chaos': sc_chaos, 'bad-weather': sc_bad_weather, 'busy': sc_busy, 
 
 
 def scale():
-    """5 days at 23M events/day through the CLI, every row checked."""
-    days, density = 5, 266
-    opts = {'step': 1, 'density': density, 'pad': 250}
+    """DAYS days at DENSITY events/s through the CLI (default 5 days at 23M/day), every row checked.
+    Optional: PAD (bytes of _raw padding), NOISE (extra fields), PARALLEL, FORMAT."""
+    days, density = int(os.environ.get('DAYS', 5)), int(os.environ.get('DENSITY', 266))
+    opts = {'step': 1, 'density': density, 'pad': int(os.environ.get('PAD', 250)), 'noise': int(os.environ.get('NOISE', 0))}
     mock = Mock(fork=True, opts=opts)
     out = tempfile.mkdtemp(prefix='cli-scale-')
     try:
         common = ['--search', 'index=main', '--earliest', str(NOW - days * 86400), '--latest', str(NOW),
-                  '--slice', '15m', '--parallel', '4', '--split-size', '1GB', '--progress', '--progress-interval', '60']
+                  '--slice', '15m', '--parallel', os.environ.get('PARALLEL', '4'), '--format', os.environ.get('FORMAT', 'csv'),
+                  '--split-size', '1GB', '--progress', '--progress-interval', '60']
         t = time.time()
         rc, log = run_cli(cli_args(mock, out, *common), timeout=7200)
         secs = time.time() - t
