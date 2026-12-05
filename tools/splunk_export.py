@@ -38,6 +38,7 @@ import argparse
 import base64
 import concurrent.futures
 import csv
+import datetime
 import gzip
 import hashlib
 import io
@@ -56,7 +57,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = '2.3.0'
+VERSION = '2.4.0'
 INTERNAL_KEEP = {'_time', '_raw'}
 TRANSFORMING_RE = re.compile(r'\|\s*(stats|chart|timechart|top|rare|dedup|sort|head|tail|transaction|eventstats|streamstats|join|append|appendcols|tstats|inputlookup|rest|dbinspect|metadata|geostats|xyseries|untable)\b', re.I)
 BUSY_PATIENCE = 1800    # seconds to wait out Splunk's concurrent search limit
@@ -430,6 +431,36 @@ def _csv_cell(v):
     return '"' + v.replace('"', '""') + '"' if _CSV_SPECIAL(v) else v
 
 
+_TSV_SPECIAL = re.compile('[\t\n\r\\\\]').search
+
+
+def _tsv_cell(v):
+    """One TSV cell: tab, newline, carriage return and backslash written as \\t \\n \\r \\\\ (as the Splunk app does)."""
+    if v.__class__ is not str:
+        if v is None:
+            return ''
+        if isinstance(v, list):
+            v = '\n'.join([x if x.__class__ is str else str(x) for x in v])
+        else:
+            v = str(v)
+    if not _TSV_SPECIAL(v):
+        return v
+    return v.replace('\\', '\\\\').replace('\t', '\\t').replace('\n', '\\n').replace('\r', '\\r')
+
+
+def to_epoch(v):
+    """Splunk's _time text (2023-11-14T22:13:19.000+00:00) as epoch seconds with 3 decimals; anything else unchanged."""
+    if v.__class__ is not str:
+        return v
+    try:
+        t = datetime.datetime.fromisoformat(v.replace('Z', '+00:00'))
+    except ValueError:
+        return v
+    if t.tzinfo is None:
+        t = t.replace(tzinfo=datetime.timezone.utc)
+    return '%.3f' % (round(t.timestamp() * 1000) / 1000)
+
+
 def csv_line(values):
     """Format one CSV row. About 2.5x faster than csv.writer for typical events."""
     line = ','.join([_csv_cell(v) for v in values])
@@ -447,9 +478,12 @@ class SliceWriter:
     BATCH = 1 << 18  # bytes buffered before they go to the compressor / file
 
     def __init__(self, out_dir, prefix, slice_no, fmt, gz, max_bytes, max_rows, fields, drop_internal,
-                 schema_lookahead=10000, gzip_level=6):
+                 schema_lookahead=10000, gzip_level=6, bom=False, time_format='iso'):
         self.out_dir, self.prefix, self.slice_no = out_dir, prefix, slice_no
         self.fmt, self.gz, self.max_bytes, self.max_rows = fmt, gz, max_bytes, max_rows
+        self.delimited = fmt in ('csv', 'tsv')   # has a header row
+        self.bom = bool(bom) and self.delimited   # UTF-8 byte order mark, so Excel reads the file as UTF-8
+        self.epoch = time_format == 'epoch'
         self.gzip_level = gzip_level
         self.fixed = list(fields) if fields else None
         self.drop_internal = drop_internal
@@ -469,7 +503,7 @@ class SliceWriter:
         self._limit_bytes = max_bytes or float('inf')
 
     def _name(self, n):
-        ext = '.csv' if self.fmt == 'csv' else '.jsonl'
+        ext = {'csv': '.csv', 'tsv': '.tsv'}.get(self.fmt, '.jsonl')
         return '%s_s%05d_p%03d%s%s' % (self.prefix, self.slice_no, n, ext, '.gz' if self.gz else '')
 
     def _keep(self, k):
@@ -495,8 +529,9 @@ class SliceWriter:
         stream = gzip.GzipFile(filename='', mode='wb', fileobj=raw, compresslevel=self.gzip_level, mtime=0) if self.gz else raw
         self.cur = {'name': name, 'raw': raw, 'stream': stream}
         self._rows = self._bytes = 0
-        if self.fmt == 'csv':
-            b = csv_line(self.header).encode('utf-8')
+        if self.delimited:
+            line = csv_line(self.header) if self.fmt == 'csv' else '\t'.join(_tsv_cell(h) for h in self.header) + '\n'
+            b = (b'\xef\xbb\xbf' if self.bom else b'') + line.encode('utf-8')
             self._batch.append(b)
             self._batch_bytes += len(b)
             self._bytes = len(b)
@@ -537,6 +572,9 @@ class SliceWriter:
 
     def _emit_csv(self, row):
         get = row.get
+        if self.fmt == 'tsv':
+            self._emit(('\t'.join([_tsv_cell(get(k, '')) for k in self.header]) + '\n').encode('utf-8'))
+            return
         line = ','.join([_csv_cell(get(k, '')) for k in self.header])
         self._emit(((line or '""') + '\n').encode('utf-8'))
 
@@ -558,6 +596,8 @@ class SliceWriter:
         self.header = cols
 
     def add(self, row):
+        if self.epoch and '_time' in row:
+            row['_time'] = to_epoch(row['_time'])
         if self.fmt == 'jsonl':
             if not row.keys() <= self._known:
                 self._learn(row)
@@ -590,7 +630,7 @@ class SliceWriter:
             self._emit_csv(r)
 
     def finish(self):
-        if self.fmt == 'csv' and self.header is None and self.pending:
+        if self.delimited and self.header is None and self.pending:
             self._drain()
         self._close()
         return self.parts
@@ -656,7 +696,7 @@ def export_slice(s):
     state = {}
     while True:
         w = SliceWriter(a.out, a.prefix, s['n'], a.format, a.gzip, a.split_size, a.split_rows,
-                        a.fields, not a.keep_internal, a.schema_lookahead, a.gzip_level)
+                        a.fields, not a.keep_internal, a.schema_lookahead, a.gzip_level, a.bom, a.time_format)
         rows = counted = 0
         try:
             if stop.is_set():
@@ -797,6 +837,105 @@ def build_verify_script(script_name, parts, export_id=None, finished=None, part_
     return out.replace('@@LIST@@', listing)
 
 
+def build_verify_sh(script_name, parts, export_id=None, finished=None, part_pattern=''):
+    """The sh script saved with every export (the same script the Splunk app writes; keep the two in step)."""
+    rows = sum(p.get('rows') or 0 for p in parts)
+    listing = ['\t'.join([p['file'], '-' if p.get('bytes') is None else str(p['bytes']), p.get('sha256') or '-',
+                          str(p.get('rows') or 0)]) for p in parts]
+    return '\n'.join([
+        '#!/bin/sh',
+        '# Large Export: verify this export.',
+        '#',
+        '# Checks that every exported file is in this folder, has the recorded size',
+        '# and the recorded SHA-256 checksum. Needs sh and sha256sum (Linux, Git Bash)',
+        '# or shasum (macOS).',
+        '#',
+        '# Run it in the export folder:   sh ' + script_name,
+        '# Exit code: 0 = everything matches, 1 = something is missing or different.',
+        '#',
+        '# Export:   ' + (export_id or '-'),
+        '# Finished: ' + (finished or '-'),
+        '# Files:    %d   Rows: %d' % (len(parts), rows),
+        'cd "$(dirname "$0")" || exit 1',
+        'if command -v sha256sum >/dev/null 2>&1; then sha() { sha256sum "$1" | cut -d " " -f 1; }',
+        'elif command -v shasum >/dev/null 2>&1; then sha() { shasum -a 256 "$1" | cut -d " " -f 1; }',
+        'else sha() { echo -; }; echo "sha256sum or shasum not found: checking presence and size only"; fi',
+        'tab=$(printf "\\t")',
+        'ok=0; missing=0; wrong_size=0; wrong_hash=0; not_hashed=0; extra=0; listed="|"',
+        'while IFS="$tab" read -r name size hash rows; do',
+        '    [ -n "$name" ] || continue',
+        '    listed="$listed$name|"',
+        '    if [ ! -f "$name" ]; then echo "MISSING      $name"; missing=$((missing + 1)); continue; fi',
+        '    if [ "$size" != "-" ]; then',
+        '        len=$(wc -c < "$name" | tr -d " ")',
+        '        if [ "$len" != "$size" ]; then echo "WRONG SIZE   $name  ($len bytes, expected $size)"; wrong_size=$((wrong_size + 1)); continue; fi',
+        '    fi',
+        '    if [ "$hash" != "-" ]; then',
+        '        actual=$(sha "$name")',
+        '        if [ "$actual" = "-" ]; then not_hashed=$((not_hashed + 1))',
+        '        elif [ "$actual" != "$hash" ]; then echo "WRONG HASH   $name  ($actual, expected $hash)"; wrong_hash=$((wrong_hash + 1)); continue; fi',
+        '    else',
+        '        not_hashed=$((not_hashed + 1))',
+        '    fi',
+        '    ok=$((ok + 1))',
+        "done <<'LX_FILE_LIST'",
+    ] + listing + [
+        'LX_FILE_LIST',
+        ('for f in ' + part_pattern + '; do') if part_pattern else 'for f in; do',
+        '    [ -f "$f" ] || continue',
+        '    case "$listed" in *"|$f|"*) ;; *) echo "EXTRA        $f  (not part of this export)"; extra=$((extra + 1)) ;; esac',
+        'done',
+        'echo',
+        'echo "%d file(s) listed: $ok OK, $missing missing, $wrong_size wrong size, $wrong_hash wrong checksum."' % len(parts),
+        'if [ "$not_hashed" -gt 0 ]; then echo "$not_hashed file(s) had no checksum to compare (size checked only)."; fi',
+        'if [ "$extra" -gt 0 ]; then echo "$extra other file(s) look like part files but are not in the list."; fi',
+        'if [ $((missing + wrong_size + wrong_hash)) -eq 0 ]; then echo "RESULT: OK"; exit 0; fi',
+        'echo "RESULT: FAILED"',
+        'exit 1',
+        '',
+    ])
+
+
+def who_am_i(client):
+    """The signed-in user's name, or '' if Splunk will not say."""
+    try:
+        d = client.get_json('authentication/current-context')
+        return d['entry'][0]['content'].get('username') or ''
+    except (SplunkError, KeyError, IndexError, TypeError, AttributeError):
+        return ''
+
+
+def build_summary(m, a, user=''):
+    """summary.txt: what was exported, when and by whom, in plain text."""
+    rng = m.get('range')
+    lines = [
+        'splunk-export %s: export summary' % VERSION,
+        '',
+        'Exported by:   ' + (user or '(not recorded)'),
+        'Started:       ' + (m.get('started') or '-'),
+        'Finished:      ' + (m.get('finished') or '-'),
+        ('Search job:    ' + a.sid) if a.sid else ('Search:        ' + ' '.join((a.search or '').split())),
+        None if a.sid else 'App context:   ' + a.app,
+        ('Time range:    %s  to  %s  (UTC; earliest included, latest excluded)' % (iso(rng[0]), iso(rng[1]))) if rng else None,
+        ('As entered:    %s  to  %s' % (a.earliest, a.latest)) if rng else None,
+        'Rows:          ' + format(m.get('rows', 0), ','),
+        'Files:         %d  (%s on disk, %s uncompressed)' % (m.get('files', 0), fmt_bytes(m.get('bytes', 0)), fmt_bytes(m.get('bytes_uncompressed', 0))),
+        'Format:        ' + a.format + (', gzip' if a.gzip else '') + (', UTF-8 byte order mark' if a.bom and a.format != 'jsonl' else '')
+        + (', _time in epoch seconds' if a.time_format == 'epoch' else ''),
+        '',
+        'Files in this export:',
+        '  %-18s the data' % (a.prefix + '_s*'),
+        '  %-18s rows, size and SHA-256 of every file, the settings' % 'manifest.json',
+        '  %-18s checks every file (Windows PowerShell)' % 'verify.ps1',
+        '  %-18s checks every file (Linux, macOS, Git Bash)' % 'verify.sh',
+        '  %-18s checksums for sha256sum -c' % 'sha256.txt',
+        '',
+        'To check the files: powershell -ExecutionPolicy Bypass -File .\\verify.ps1   or   sh verify.sh   or   splunk-export verify <folder>',
+        '',
+    ]
+    return '\n'.join(l for l in lines if l is not None)
+
+
 # ----------------------------------------------------------------------------
 # Orchestration
 # ----------------------------------------------------------------------------
@@ -821,7 +960,7 @@ class Exporter:
         return {'search': a.search, 'sid': a.sid, 'earliest': a.earliest, 'latest': a.latest, 'slice': a.slice,
                 'format': a.format, 'gzip': a.gzip, 'split_size': a.split_size, 'split_rows': a.split_rows,
                 'fields': a.fields, 'keep_internal': a.keep_internal, 'all_fields': a.all_fields,
-                'app': a.app, 'prefix': a.prefix}
+                'app': a.app, 'prefix': a.prefix, 'time_format': a.time_format, 'bom': a.bom}
 
     def load_or_plan(self, client):
         os.makedirs(self.a.out, exist_ok=True)
@@ -830,6 +969,8 @@ class Exporter:
                 m = json.load(f)
             old = dict(m.get('config') or {})
             old.setdefault('sid', None)  # manifests written by 1.x
+            old.setdefault('time_format', 'iso')  # and by 2.3 and earlier
+            old.setdefault('bom', False)
             if old != self.fingerprint():
                 raise SystemExit('error: %s holds an export with different settings. Use the same arguments to '
                                  'resume, a different --out, or --restart to start over.' % self.a.out)
@@ -945,16 +1086,26 @@ class Exporter:
         raw = sum(p['bytes_uncompressed'] for s in m['slices'] for p in s['parts'])
         m.update(complete=not failed, rows=rows, files=files, bytes=size, bytes_uncompressed=raw, finished=iso(time.time()))
         self.save(m)
-        if failed and os.path.exists(os.path.join(self.a.out, 'verify.ps1')):
-            os.remove(os.path.join(self.a.out, 'verify.ps1'))   # never leave a script that describes another state
-        if not failed:
-            # Checks the files without this tool: present, right size, right SHA-256.
-            try:
-                parts = [p for s in m['slices'] for p in s['parts']]
-                with open(os.path.join(self.a.out, 'verify.ps1'), 'w', newline='') as f:
-                    f.write(build_verify_script('verify.ps1', parts, finished=m.get('finished'), part_pattern=self.a.prefix + '_s*'))
-            except OSError as e:
-                log('could not write verify.ps1: %s' % e)
+        extras = ('verify.ps1', 'verify.sh', 'sha256.txt', 'summary.txt')
+        if failed:
+            for name in extras:   # never leave files that describe another state
+                if os.path.exists(os.path.join(self.a.out, name)):
+                    os.remove(os.path.join(self.a.out, name))
+        else:
+            # Check the files without this tool (present, right size, right SHA-256), and describe the export.
+            parts = [p for s in m['slices'] for p in s['parts']]
+            texts = {
+                'verify.ps1': build_verify_script('verify.ps1', parts, finished=m.get('finished'), part_pattern=self.a.prefix + '_s*'),
+                'verify.sh': build_verify_sh('verify.sh', parts, finished=m.get('finished'), part_pattern=self.a.prefix + '_s*'),
+                'sha256.txt': ''.join('%s  %s\n' % (p['sha256'], p['file']) for p in parts),
+                'summary.txt': build_summary(m, self.a, who_am_i(client)),
+            }
+            for name in extras:
+                try:
+                    with open(os.path.join(self.a.out, name), 'w', newline='', encoding='utf-8') as f:
+                        f.write(texts[name])
+                except OSError as e:
+                    log('could not write %s: %s' % (name, e))
         el = time.time() - self.t0
         log('%s: %s rows, %d file(s), %s on disk (%s uncompressed), %s, %s rows/s' % (
             'Done' if not failed else 'Finished with %d failed slice(s); re-run to retry them' % len(failed),
@@ -1092,9 +1243,11 @@ def cmd_verify(a):
             if a.rows:
                 opener = gzip.open if fp.endswith('.gz') else open
                 try:
-                    with opener(fp, 'rt', encoding='utf-8', newline='') as f:
+                    with opener(fp, 'rt', encoding='utf-8-sig', newline='') as f:
                         if '.csv' in fp:
                             n = sum(1 for _ in csv.reader(f)) - 1
+                        elif '.tsv' in fp:
+                            n = sum(1 for line in f if line.strip()) - 1
                         else:
                             n = sum(1 for line in f if line.strip())
                 except (OSError, EOFError, csv.Error) as e:
@@ -1157,7 +1310,9 @@ def _add_output(p, estimate=False):
     if not estimate:
         g.add_argument('--out', required=True, help='output directory (holds part files and manifest.json)')
         g.add_argument('--prefix', default='export', help='file name prefix (default export)')
-    g.add_argument('--format', choices=('csv', 'jsonl'), default='csv')
+    g.add_argument('--format', choices=('csv', 'tsv', 'jsonl'), default='csv')
+    g.add_argument('--time-format', choices=('iso', 'epoch'), default='iso', help='_time as Splunk returns it (iso, default) or as epoch seconds')
+    g.add_argument('--bom', action='store_true', help='CSV/TSV: start each file with a UTF-8 byte order mark, so Excel reads it as UTF-8')
     g.add_argument('--no-gzip', dest='gzip', action='store_false', help='write uncompressed files')
     g.add_argument('--gzip-level', type=int, choices=range(1, 10), default=6, metavar='1-9',
                    help='gzip effort: 1 = fastest, 9 = smallest (default 6)')

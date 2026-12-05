@@ -70,8 +70,24 @@ nothing needed fixing. All 9 CLI stress scenarios pass.
 | 6.4 | The command-line exporter gave up after `--retries` tries at the concurrent search limit or during an outage, ignored `Retry-After`, and logged raw HTML. | Same behaviour as the app: wait up to 30 and 10 minutes, honour `Retry-After`, strip HTML. | `busy` in `stress_cli.py`, unit tests |
 | 6.5 | The test harness let a stopped run keep writing after its replacement had started. | Harness only: writes from a stopped run are refused, as a closed browser tab would. | `crash-storm`, `stalled-disk` |
 
+## Version 1.10.0 (app) and 2.4.0 (command line)
+
+| # | Found | Fix | Test |
+|---|---|---|---|
+| 7.1 | The saved-search list stopped at 500 entries. | All are listed, with a filter box. | browser test section 12 |
+| 7.2 | The field sample only saw the newest 1,000 events, so fields of older data were missed. | 200 events from each fifth of the range. | unit test |
+| 7.3 | With several roles, limits inherited from other roles (`imported_srchJobsQuota`) were not counted. | The larger of the role's own and inherited limit is used. Not checked against a real Splunk. | unit test |
+| 7.4 | The resume file was rewritten at most every 30 seconds, so up to 30 seconds of files were redone after a resume from it. | The gap is 20 times what the last write took, between 1 and 30 seconds. | stress `resume-from-folder` |
+| 7.5 | In download mode an unfinished export could only be resumed in the same browser. | Pause and stop download `prefix_resume.json`; "Resume from a file" continues from it. | browser test section 12 |
+| 7.6 | A queue stopped at the first failed export. | Optional: the failed export stays in the queue and the next one runs. | browser test section 12 |
+| 7.7 | "Since the last export" was keyed on the search text only. | Also kept per saved-settings name. | browser test section 12 |
+| 7.8 | An empty field list box showed on the page: a CSS rule overrode `hidden`. | `hidden` always wins inside the app. | screenshot |
+| 7.9 | Test harness: a browser test waited for "Done:" and could match the previous run's line. | The log is cleared first and the wait matches the full line. | browser test |
+
 ## Known limits, not fixed
 
 - With checksums on, the checkpoint outgrows browser storage (about 5 million characters) at about 63,000 files. From 1.9.0 the resume file in the export folder still allows a resume (folder mode only); it is rewritten at most every 30 seconds, so up to 30 seconds of files are redone.
 - A single event over about 500 MB cannot be exported through a browser.
+- The Azure upload is tested only against the mock blob store. Real Azure, its CORS rules, and a content security policy on a Splunk Cloud site that may block the storage host, are untested.
+- A scheduled start needs the tab open and the computer awake at that time.
 - Five failed or vanished jobs in a row for the same slice stop the export; Resume continues from the last saved file.

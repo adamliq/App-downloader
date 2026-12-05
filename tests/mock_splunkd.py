@@ -191,6 +191,8 @@ class State:
         import random
         self.rng = random.Random(1)
         self.faults = {'error': 0, 'reset': 0, 'vanish': 0}
+        self.blobs = {}     # Azure-like blob store: name -> bytes
+        self.blocks = {}    # (name, block id) -> bytes, not yet committed
 
 
 STATE = State()
@@ -201,6 +203,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def log_message(self, *args):  # keep test output quiet
         pass
+
+    def handle(self):
+        try:
+            super().handle()
+        except (ConnectionResetError, BrokenPipeError):   # the client went away (a pause, a closed tab)
+            pass
 
     # -- helpers -------------------------------------------------------
     def _send(self, code, obj, ctype='application/json'):
@@ -242,6 +250,8 @@ class Handler(BaseHTTPRequestHandler):
     # -- verbs ---------------------------------------------------------
     def do_GET(self):
         path = urlparse(self.path).path
+        if path.startswith('/_blob/'):
+            return self._blob()
         if path == '/_mock':
             return self._control()
         if path.startswith('/static/'):
@@ -254,7 +264,63 @@ class Handler(BaseHTTPRequestHandler):
         self._api()
 
     def do_DELETE(self):
+        if urlparse(self.path).path.startswith('/_blob/'):
+            return self._blob()
         self._api()
+
+    def do_PUT(self):
+        if urlparse(self.path).path.startswith('/_blob/'):
+            return self._blob()
+        self._err(405, 'method not allowed')
+
+    def _blob(self):
+        """A small fake of Azure Blob storage with a container SAS (sig=testsig): Put Blob, Put Block,
+        Put Block List, Delete Blob, Get Blob. Opts: blob_error_rate (503 ServerBusy)."""
+        from urllib.parse import unquote
+        u = urlparse(self.path)
+        q = {k: v[0] for k, v in parse_qs(u.query).items()}
+        name = unquote(u.path[len('/_blob/'):])
+        length = int(self.headers.get('Content-Length') or 0)
+        try:
+            body = self.rfile.read(length) if length else b''
+        except OSError:   # the client gave up (a paused upload)
+            self.close_connection = True
+            return
+
+        def xml(code, c):
+            return self._send(code, ('<?xml version="1.0" encoding="utf-8"?><Error><Code>%s</Code><Message>%s</Message></Error>' % (c, c)).encode(), 'application/xml')
+        if q.get('sig') != 'testsig':
+            return xml(403, 'AuthenticationFailed')
+        with STATE.lock:
+            roll = STATE.rng.random()
+            if self.command in ('PUT', 'DELETE') and roll < STATE.opts.get('blob_error_rate', 0):
+                STATE.faults['blob'] = STATE.faults.get('blob', 0) + 1
+                return xml(503, 'ServerBusy')
+            if self.command == 'PUT':
+                if q.get('comp') == 'block':
+                    STATE.blocks[(name, q.get('blockid'))] = body
+                    return self._send(201, b'', 'text/plain')
+                if q.get('comp') == 'blocklist':
+                    ids = re.findall(r'<Latest>([^<]*)</Latest>', body.decode())
+                    if not ids or any((name, i) not in STATE.blocks for i in ids):
+                        return xml(400, 'InvalidBlockList')
+                    STATE.blobs[name] = b''.join(STATE.blocks[(name, i)] for i in ids)
+                    for k in [k for k in STATE.blocks if k[0] == name]:
+                        del STATE.blocks[k]
+                    return self._send(201, b'', 'text/plain')
+                if self.headers.get('x-ms-blob-type') != 'BlockBlob':
+                    return xml(400, 'MissingRequiredHeader')
+                STATE.blobs[name] = body
+                return self._send(201, b'', 'text/plain')
+            if self.command == 'DELETE':
+                if name not in STATE.blobs:
+                    return xml(404, 'BlobNotFound')
+                del STATE.blobs[name]
+                return self._send(202, b'', 'text/plain')
+            if name not in STATE.blobs:
+                return xml(404, 'BlobNotFound')
+            data = STATE.blobs[name]
+        return self._send(200, data, 'application/octet-stream')
 
     def _control(self):
         q = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
@@ -270,6 +336,8 @@ class Handler(BaseHTTPRequestHandler):
                 STATE.api_calls = 0
                 STATE.outage_until = 0
                 STATE.outage_pending = False
+                STATE.blobs = {}
+                STATE.blocks = {}
             if 'job_cap' in q:
                 STATE.job_cap = int(q['job_cap']) or None
             if 'fail_results_once' in q:
@@ -289,6 +357,9 @@ class Handler(BaseHTTPRequestHandler):
                     'faults': STATE.faults, 'touches': STATE.touches,
                     'job_info': {sid: {'search': j.get('search'), 'custom': j.get('custom'), 'params': j.get('params')} for sid, j in STATE.jobs.items()},
                     'searches': [r[2].get('search') for r in STATE.requests if r[1] == 'search/jobs' and r[0] == 'POST'][-200:]}
+            if q.get('blobs'):
+                info['blobs'] = {n: {'size': len(b), 'sha256': hashlib.sha256(b).hexdigest()} for n, b in STATE.blobs.items()}
+                info['uncommitted_blocks'] = len(STATE.blocks)
         self._send(200, info)
 
     def _static(self, name):
@@ -387,7 +458,14 @@ class Handler(BaseHTTPRequestHandler):
             if m.group(1) not in quotas:
                 return self._err(403, 'insufficient permission to access this resource')
             q = quotas[m.group(1)]
-            return self._send(200, {'entry': [{'name': m.group(1), 'content': {'srchJobsQuota': q[0], 'srchDiskQuota': q[1], 'rtSrchJobsQuota': 6}}]})
+            content = {'srchJobsQuota': q[0], 'srchDiskQuota': q[1], 'rtSrchJobsQuota': 6}
+            imp = STATE.opts.get('role_imported', {}).get(m.group(1))   # limits inherited from imported roles
+            if imp:
+                content.update(imported_roles=['inherited'], imported_srchJobsQuota=imp[0], imported_srchDiskQuota=imp[1])
+            cum = STATE.opts.get('role_cumulative', {}).get(m.group(1))
+            if cum:
+                content['cumulativeSrchJobsQuota'] = cum
+            return self._send(200, {'entry': [{'name': m.group(1), 'content': content}]})
         if rel == 'data/user-prefs/general' and self.command == 'GET':
             return self._send(200, {'entry': [{'name': 'general', 'content': {'tz': STATE.opts.get('user_tz', 'Europe/Berlin')}}]})
         if rel == 'saved/searches' and self.command == 'GET':

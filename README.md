@@ -19,7 +19,7 @@ See [docs/RESEARCH.md](docs/RESEARCH.md) for the problem analysis and the other 
 
 ### Install
 ```bash
-./tools/package_app.sh          # -> dist/large_export-1.9.0.spl (a built copy is committed in dist/)
+./tools/package_app.sh          # -> dist/large_export-1.10.0.spl (a built copy is committed in dist/)
 ```
 - **Splunk Cloud**: Apps → Manage Apps → *Upload App* (private app). It goes through automated vetting. The app has no Python, no REST handlers, no inputs and no outbound connections, only a Simple XML dashboard with a JS/CSS file.
 - **Splunk Enterprise**: Apps → Install app from file, or untar into `$SPLUNK_HOME/etc/apps/`.
@@ -37,11 +37,30 @@ Open **Large Export** from the app menu.
 
 Or switch to **Results of an existing job (SID)** to page out a job you already ran.
 
-Output: `prefix_part00001.csv.gz`, `prefix_part00002.csv.gz`, … plus `prefix_manifest.json` (row count, size and SHA-256 of every file, the resolved time range, rows per slice, and any warnings), `prefix_sha256.txt` (for `sha256sum -c`), `prefix_verify.ps1` and `prefix_log_<time>.txt` (the log of each run). While an export is unfinished the folder also holds `prefix_resume.json`.
+Output: `prefix_part00001.csv.gz`, `prefix_part00002.csv.gz`, … plus `prefix_manifest.json` (row count, size and SHA-256 of every file, the resolved time range, rows per slice, slices with warnings, and any warnings), `prefix_sha256.txt` (for `sha256sum -c`), `prefix_summary.txt`, `prefix_verify.ps1`, `prefix_verify.sh` and `prefix_log_<time>.txt` (the log of each run). While an export is unfinished the folder also holds `prefix_resume.json`.
 
 **Verify a folder** re-reads a finished export and checks every file against the manifest: present, right size, right SHA-256, no leftovers.
 
 **Time range.** Earliest and Latest take Splunk relative times (`-7d@d`, `@d`, `now`), or pick a date and time with the pickers under each box. "Time zone for picked times" sets the zone of the pickers: this computer's zone (the default), UTC, or any named zone. The form shows what Earliest and Latest are in UTC. Picked times are sent to Splunk as exact epoch times, so the user's Splunk time-zone preference does not shift them. Changing the zone keeps the picked clock time.
+
+**New in 1.10.0.**
+
+| Feature | What it does |
+|---|---|
+| Upload to Azure Blob storage | Paste a container SAS URL (create and write permission) and the files go straight to the container, in 8 MB blocks, with retries. Pause and Resume work; the URL is not stored, so paste it again to resume. The storage account needs a CORS rule for the Splunk site. Not tried against real Azure. |
+| Start at | Starts the export, or the queue, at a set time. The tab must stay open. |
+| Max requests per second | Caps the requests sent to Splunk, to be gentle on a shared search head. |
+| sh verify script | `prefix_verify.sh` does what `prefix_verify.ps1` does, on Linux, macOS (`shasum`) and Git Bash. |
+| Summary file | `prefix_summary.txt`: who exported what, when, how many rows and files, and how to check them. |
+| Re-export slices with warnings | After an export, each slice that had a warning (for example truncated) can be added to the queue as its own export. |
+| Queue goes on after a failure | Optional: a failed export stays in the queue and the next one starts. |
+| Settings to a file | Export the saved settings, the queue and the export history to a file, and import them in another browser. |
+| Resume from a file | In browsers without folder access, Pause downloads `prefix_resume.json`; "Resume from a file" continues from it. |
+| Saved-search filter | Lists all saved searches (not only the first 500), with a filter box. |
+| Field sample | Taken from five points across the time range, not only the newest events. |
+| Role check | Also counts limits inherited from other roles, and mentions a limit shared by everyone with the role. |
+| Since the last export | Follows the saved settings that were selected, so editing the search text does not lose it. |
+| Resume file | Written more often while that is cheap (every 1 to 30 seconds). |
 
 **New in 1.9.0.**
 
@@ -108,7 +127,8 @@ splunk-export export   --search 'index=web' --earliest -5d@d --latest @d --slice
 splunk-export verify ./web_export                                                       # SHA-256 + sizes (+ --rows)
 ```
 - **Resume** after Ctrl-C, a crash or failed slices: run the same command again.
-- `--sid <id>` exports an existing job; `--dry-run` lists the slices; `--fields a,b,c`, `--format jsonl`, `--no-gzip`, `--gzip-level 1-9`, `--split-rows N`.
+- `--sid <id>` exports an existing job; `--dry-run` lists the slices; `--fields a,b,c`, `--format tsv|jsonl`, `--time-format epoch`, `--bom`, `--no-gzip`, `--gzip-level 1-9`, `--split-rows N`.
+- A finished export also has `verify.ps1`, `verify.sh`, `sha256.txt` and `summary.txt`.
 - Exit codes: `0` complete, `1` verify found problems, `2` some slices failed, `130` interrupted.
 
 ## Tests
@@ -126,7 +146,8 @@ Stress tests (fault injection, pause storms, schema extremes, adaptive splitting
 ```bash
 python3 tests/stress/stress_cli.py                          # CLI: faults, Ctrl-C, kill -9, verify, estimate
 python3 tests/stress/stress_cli.py scale                    # CLI: 115M rows
-node tests/stress/stress_engine.mjs                         # 14 scenarios, every row validated; SEED=n varies fault timing
+node tests/stress/stress_engine.mjs                         # 25 scenarios, every row validated; SEED=n varies fault timing
+node tests/stress/stress_azure.mjs                          # upload to the mock blob store with faults and pauses
 node tests/stress/volume_browser.mjs 2000000 jsonl 1        # rows, format, gzip
 python3 tests/bench/bench_cli.py                            # client-only throughput, no server
 node tests/bench/bench_engine.mjs
@@ -138,7 +159,7 @@ The package passes Splunk AppInspect 4.4.0 with no errors, failures or warnings,
 
 ```bash
 pip install splunk-appinspect
-splunk-appinspect inspect dist/large_export-1.9.0.spl --mode precert --included-tags cloud --included-tags private_app
+splunk-appinspect inspect dist/large_export-1.10.0.spl --mode precert --included-tags cloud --included-tags private_app
 ```
 
 This is the same static check Splunk Cloud runs when you upload a private app. It is not a substitute for installing it on your stack.

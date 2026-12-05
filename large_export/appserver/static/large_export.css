@@ -36,3 +36,13 @@
 .lx-queue { margin: 6px 0; font-size: 12px; }
 .lx-queue-item { display: flex; gap: 10px; align-items: center; padding: 2px 0; }
 .lx-queue-item .btn { padding: 1px 6px; font-size: 11px; }
+
+/* 1.10.0 */
+.lx .lx-inline { display: inline-block; margin-left: 12px; }
+.lx .lx-redo { margin: 8px 0; padding: 8px 10px; border: 1px solid #e0b252; background: #fff8e6; }
+.lx .lx-redo-item { margin: 4px 0; }
+.lx .lx-redo-all { margin-top: 6px; }
+.lx .lx-saved-filter { margin: 0 8px; min-width: 220px; }
+.lx .lx-when { margin-bottom: 4px; }
+.lx .lx-azure .lx-azure-url { width: 100%; box-sizing: border-box; font-family: monospace; }
+.lx [hidden] { display: none !important; }

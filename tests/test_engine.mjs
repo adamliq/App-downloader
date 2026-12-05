@@ -721,6 +721,25 @@ sys.stdout.buffer.write(se.build_verify_script('web_verify.ps1', json.loads(sys.
   assert.equal(py, ps);
 });
 
+test('the sh verify script is the same from the app and the command-line tool', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const parts = [
+    { file: 'web_part00001.csv.gz', bytes: 4217407, sha256: 'a1'.repeat(32), rows: 50000 },
+    { file: 'web_part00003.csv.gz', rows: 7 }
+  ];
+  const js = LX.buildVerifyShScript('verify.sh', parts, { exportId: 'lx-abc', finishedAt: '2026-12-05T00:00:00.000Z', partPattern: 'web_part*' });
+  assert.ok(js.includes('web_part00001.csv.gz\t4217407\t' + 'a1'.repeat(32) + '\t50000\nweb_part00003.csv.gz\t-\t-\t7\nLX_FILE_LIST\n'));
+  assert.ok(/^[\x09\x0a\x20-\x7e]*$/.test(js));
+  const py = execFileSync('python3', ['-c', `
+import sys, json
+sys.path.insert(0, 'tools')
+import splunk_export as se
+sys.stdout.write(se.build_verify_sh('verify.sh', json.loads(sys.argv[1]), export_id='lx-abc', finished='2026-12-05T00:00:00.000Z', part_pattern='web_part*'))
+`, JSON.stringify(parts)], { cwd: new URL('..', import.meta.url).pathname, encoding: 'utf8' });
+  assert.equal(py, js);
+  assert.equal(execFileSync('sh', ['-n'], { input: js }).length, 0, 'sh -n: no syntax errors');
+});
+
 test('TSV with byte order mark and epoch _time; checksum file; slice detail and range in the manifest; no resume file left', async () => {
   await mock({ reset: 1 });
   const sink = LX.memorySinkFactory();
@@ -791,4 +810,143 @@ test('the first results page is small, and later pages are sized from the rows s
   const later = counts.filter((n) => n !== 1000);
   assert.ok(later.length && later.every((n) => n > 1000 && n < 50000), JSON.stringify(counts));
   assert.ok(logs.some((l) => /rows are requested at a time/.test(l)), logs.join('\n'));
+});
+
+test('sh verify script: passes on the export, and reports missing, changed, resized and extra files (sh, dash, bash; sha256sum and shasum)', async () => {
+  const { execFileSync, spawnSync } = await import('node:child_process');
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  await mock({ reset: 1 });
+  const sink = LX.memorySinkFactory();
+  const m = await LX.runExport({ api: api(), sinkFactory: sink, log: quiet,
+    config: { search: 'index=main', earliest: String(1700000000 - 7200), latest: '1700000000', sliceSec: 3600, maxRows: 300, prefix: 'sh t' } });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lx-sh-'));
+  for (const [n, b] of Object.entries(sink.files)) fs.writeFileSync(path.join(dir, n), Buffer.from(b));
+  const script = path.join(dir, 'sh_t_verify.sh');
+  assert.ok(fs.existsSync(script) && fs.existsSync(path.join(dir, 'sh_t_summary.txt')));
+  const run = (shell, env) => spawnSync(shell, [script], { encoding: 'utf8', env: { ...process.env, ...(env || {}) } });
+  for (const shell of ['sh', 'dash', 'bash']) {
+    const r = run(shell);
+    assert.equal(r.status, 0, shell + ': ' + r.stdout + r.stderr);
+    assert.match(r.stdout, new RegExp(m.parts.length + ' file\\(s\\) listed: ' + m.parts.length + ' OK, 0 missing, 0 wrong size, 0 wrong checksum\\.\\nRESULT: OK'));
+  }
+  // macOS has shasum but no sha256sum.
+  const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'lx-bin-'));
+  for (const t of ['shasum', 'cut', 'wc', 'tr', 'dirname', 'printf']) {
+    const w = execFileSync('sh', ['-c', 'command -v ' + t], { encoding: 'utf8' }).trim();
+    if (w.startsWith('/')) fs.symlinkSync(w, path.join(bin, t));
+  }
+  const mac = spawnSync('/usr/bin/dash', [script], { encoding: 'utf8', env: { PATH: bin } });
+  assert.equal(mac.status, 0, mac.stdout + mac.stderr);
+  // Damage: one missing, one changed (same size), one truncated, one extra.
+  const parts = m.parts.map((p) => path.join(dir, p.file));
+  fs.unlinkSync(parts[0]);
+  const b1 = fs.readFileSync(parts[1]); b1[b1.length - 5] ^= 0xff; fs.writeFileSync(parts[1], b1);
+  fs.truncateSync(parts[2], 10);
+  fs.writeFileSync(path.join(dir, 'sh_t_part99999.csv.gz'), 'x');
+  const bad = run('dash');
+  assert.equal(bad.status, 1);
+  assert.match(bad.stdout, /MISSING      sh_t_part00001\.csv\.gz/);
+  assert.match(bad.stdout, /WRONG HASH   sh_t_part00002\.csv\.gz/);
+  assert.match(bad.stdout, /WRONG SIZE   sh_t_part00003\.csv\.gz  \(10 bytes/);
+  assert.match(bad.stdout, /EXTRA        sh_t_part99999\.csv\.gz/);
+  assert.match(bad.stdout, /1 missing, 1 wrong size, 1 wrong checksum[\s\S]*RESULT: FAILED/);
+  // Run from another directory: the script checks its own folder.
+  assert.equal(spawnSync('sh', [script], { cwd: os.tmpdir() }).status, 1);
+  fs.rmSync(dir, { recursive: true });
+  fs.rmSync(bin, { recursive: true });
+});
+
+test('summary file describes the export', async () => {
+  await mock({ reset: 1 });
+  const sink = LX.memorySinkFactory();
+  const m = await LX.runExport({ api: api(), sinkFactory: sink, log: quiet,
+    config: { search: 'index=main\n| fields _time _raw', earliest: String(1700000000 - 3600), latest: '1700000000', sliceSec: 0, prefix: 'sum', exportedBy: 'tester', timeFormat: 'epoch' } });
+  const text = Buffer.from(sink.files['sum_summary.txt']).toString();
+  assert.match(text, /^Large Export \d+\.\d+\.\d+: export summary\n/);
+  assert.match(text, /Exported by:   tester\n/);
+  assert.match(text, /Search:        search index=main \| fields _time _raw\n/);
+  assert.match(text, /Time range:    2023-11-14T21:13:20Z  to  2023-11-14T22:13:20Z/);
+  assert.match(text, /Rows:          360\n/);
+  assert.match(text, new RegExp('Files:         ' + m.parts.length + '  \\('));
+  assert.match(text, /Format:        csv, gzip, _time in epoch seconds, newest first\n/);
+  assert.ok(!/\n\n\n/.test(text));
+  assert.equal(m.exportedBy, 'tester');
+});
+
+test('slices with warnings are listed in the manifest', async () => {
+  await mock({ reset: 1 });
+  await mock({ job_cap: 100 });
+  const m = await LX.runExport({ api: api(), sinkFactory: LX.memorySinkFactory(), log: quiet,
+    config: { search: 'index=main', earliest: String(1700000000 - 7200), latest: '1700000000', sliceSec: 3600, minSliceSec: 1800, prefix: 'ws' } });
+  await mock({ job_cap: 0 });
+  assert.ok(m.warningCount > 0);
+  assert.ok(m.slicesWithWarnings.length > 0 && m.slicesWithWarnings.length <= 4, JSON.stringify(m.slicesWithWarnings));
+  for (const w of m.slicesWithWarnings) assert.ok(w.latest - w.earliest === 1800, JSON.stringify(w));
+});
+
+test('requests per second can be capped', async () => {
+  await mock({ reset: 1 });
+  const a = api();
+  const times = [];
+  const orig = a.fetch;
+  a.fetch = (u, i) => { times.push(Date.now()); return orig(u, i); };
+  await LX.runExport({ api: a, sinkFactory: LX.memorySinkFactory(), log: quiet,
+    config: { search: 'index=main', earliest: String(1700000000 - 3600), latest: '1700000000', sliceSec: 900, prefix: 'rc', maxRequestsPerSec: 20 } });
+  assert.ok(times.length > 10);
+  for (let i = 1; i < times.length; i++) assert.ok(times[i] - times[i - 1] >= 45, 'gap ' + (times[i] - times[i - 1]) + ' ms at ' + i);
+});
+
+test('role limits include inherited roles; a shared limit is mentioned', async () => {
+  await mock({ reset: 1, opts: JSON.stringify({ roles: ['user'], role_quotas: { user: [3, 100] }, role_imported: { user: [6, 250] }, role_cumulative: { user: 40 } }) });
+  const pf = await LX.preflight(api(), LX.normalizeConfig({ search: 'index=main', earliest: '-1h', parallel: 8, prefix: 'p' }));
+  assert.deepEqual([pf.jobs, pf.diskMB, pf.parallel, pf.cumulative], [6, 250, 5, 40]);
+  assert.ok(pf.notes.some(([, t]) => /shared by everyone with that role/.test(t)));
+  await mock({ reset: 1 });
+});
+
+test('field sample is spread over the range', async () => {
+  await mock({ reset: 1 });
+  const a = api();
+  const ranges = [];
+  const orig = a.dispatch.bind(a);
+  a.dispatch = (o, ...rest) => { if (/fieldsummary/.test(o.search)) ranges.push([o.earliest, o.latest, /head (\d+)/.exec(o.search)[1]]); return orig(o, ...rest); };
+  const found = await LX.sampleFields(a, LX.normalizeConfig({ search: 'index=main', earliest: String(1700000000 - 5000), latest: '1700000000', prefix: 'p' }), {});
+  assert.equal(ranges.length, 5, JSON.stringify(ranges));
+  assert.deepEqual(ranges.map((r) => r[2]), ['200', '200', '200', '200', '200']);
+  assert.equal(ranges[0][0], 1699995000);
+  assert.equal(ranges[4][1], 1700000000);
+  for (let i = 1; i < 5; i++) assert.equal(ranges[i][0], ranges[i - 1][1]);
+  assert.ok(found.find((f) => f.field === '_raw').count > 200);
+});
+
+test('Azure Blob sink: export straight into a container, through faults; large files go in blocks', async () => {
+  await mock({ reset: 1, opts: JSON.stringify({ blob_error_rate: 0.3, pad: 12000 }) });
+  const sink = LX.azureSinkFactory(origin + '/_blob/exports/daily?sv=2022-11-02&sp=cw&sig=testsig', { rOpts: { baseDelay: 5, tries: 8 } });
+  assert.equal(sink.where, origin.replace('http://', '') + '/_blob/exports/daily');
+  await mock({ opts: JSON.stringify({ blob_error_rate: 0 }) });
+  await sink.check('az');
+  await mock({ opts: JSON.stringify({ blob_error_rate: 0.3 }) });
+  const m = await LX.runExport({ api: api(), sinkFactory: sink, log: quiet, retryDelayMs: 5,
+    config: { search: 'index=main', earliest: String(1700000000 - 6 * 3600), latest: '1700000000', sliceSec: 3600, prefix: 'az', maxBytes: 10 * 1024 * 1024, gzip: false } });
+  const st = await (await fetch(origin + '/_mock?blobs=1')).json();
+  assert.ok(st.faults.blob > 0, 'faults were injected: ' + JSON.stringify(st.faults) + ' ' + JSON.stringify(m.parts.map((p) => p.bytes)));
+  const names = Object.keys(st.blobs).sort();
+  assert.ok(names.every((n) => n.startsWith('exports/daily/az_')), names.join());
+  assert.ok(!names.some((n) => /resume\.json|write-test/.test(n)), names.join());
+  for (const p of m.parts) {
+    const b = st.blobs['exports/daily/' + p.file];
+    assert.ok(b, p.file);
+    assert.deepEqual([b.size, b.sha256], [p.bytes, p.sha256]);
+  }
+  assert.ok(m.parts.some((p) => p.bytes > 8 * 1024 * 1024), 'at least one file was sent in blocks');
+  assert.equal(st.uncommitted_blocks, 0);
+  for (const f of ['az_manifest.json', 'az_verify.ps1', 'az_verify.sh', 'az_sha256.txt', 'az_summary.txt']) assert.ok(st.blobs['exports/daily/' + f], f);
+  assert.equal(m.rows, 2160);
+  assert.match(m.destination, /_blob\/exports\/daily$/);
+  // A wrong signature fails at once, with a reason.
+  await assert.rejects(LX.azureSinkFactory(origin + '/_blob/exports?sv=1&sig=wrong').check('x'), /HTTP 403 AuthenticationFailed\. The SAS URL may have expired/);
+  assert.throws(() => LX.parseBlobUrl('https://acct.blob.core.windows.net/c'), /SAS/);
+  assert.throws(() => LX.parseBlobUrl('https://acct.blob.core.windows.net/?sv=1&sig=x'), /container/);
+  await mock({ reset: 1 });
 });

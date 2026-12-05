@@ -5,10 +5,11 @@ import io
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -16,6 +17,8 @@ sys.path.insert(0, os.path.join(HERE, '..', 'tools'))
 
 import mock_splunkd  # noqa: E402
 import splunk_export  # noqa: E402
+
+EXTRAS = ['verify.ps1', 'verify.sh', 'sha256.txt', 'summary.txt']
 
 csv.field_size_limit(1 << 30)
 
@@ -55,6 +58,41 @@ class CliTest(unittest.TestCase):
     def all_parts(self, m):
         return [p for s in m['slices'] for p in s['parts']]
 
+    def test_tsv_bom_epoch_and_extra_files(self):
+        rc, err = self.run_cli('--earliest', '1699992800', '--latest', '1700000000', '--slice', '1h', '--format', 'tsv', '--bom',
+                               '--time-format', 'epoch', '--fields', '_time,seq,mv,_raw', '--no-gzip')
+        self.assertEqual(rc, 0, err)
+        m = self.manifest()
+        parts = self.all_parts(m)
+        self.assertTrue(all(p['file'].endswith('.tsv') for p in parts))
+        data = self.read_file(parts[0]['file'])
+        self.assertTrue(data.startswith(b'\xef\xbb\xbf_time\tseq\tmv\t_raw\n'))
+        lines = data[3:].decode().rstrip('\n').split('\n')
+        for line in lines[1:]:
+            cells = line.split('\t')
+            self.assertEqual(len(cells), 4, line)
+            self.assertRegex(cells[0], r'^1699\d{6}\.\d{3}$')
+            self.assertIn('\\n', cells[2])   # multivalue: newline written as \n
+        self.assertEqual(sum(p['rows'] for p in parts), 720)
+        # sha256sum -c accepts the checksum file; the sh script passes, then catches a damaged file.
+        self.assertEqual(subprocess.run(['sha256sum', '-c', '--quiet', 'sha256.txt'], cwd=self.out).returncode, 0)
+        r = subprocess.run(['sh', 'verify.sh'], cwd=self.out, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn('RESULT: OK', r.stdout)
+        with open(os.path.join(self.out, 'summary.txt')) as f:
+            summary = f.read()
+        self.assertIn('Exported by:   tester', summary)
+        self.assertIn('Rows:          720', summary)
+        self.assertIn('Format:        tsv, UTF-8 byte order mark, _time in epoch seconds', summary)
+        with open(os.path.join(self.out, parts[0]['file']), 'ab') as f:
+            f.write(b'x')
+        self.assertEqual(subprocess.run(['sh', 'verify.sh'], cwd=self.out, capture_output=True).returncode, 1)
+        # verify --rows counts TSV rows (header and byte order mark excluded).
+        with open(os.path.join(self.out, parts[0]['file']), 'rb+') as f:
+            f.truncate(parts[0]['bytes'])
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(splunk_export.main(['verify', self.out, '--rows']), 0)
+
     def test_csv_gzip_split(self):
         rc, err = self.run_cli('--earliest', '-6h', '--slice', '1h', '--parallel', '3', '--split-rows', '100')
         self.assertEqual(rc, 0, err)
@@ -64,7 +102,7 @@ class CliTest(unittest.TestCase):
         self.assertEqual(m['rows'], 6 * 360)
         parts = self.all_parts(m)
         self.assertEqual(len(parts), 6 * 4)  # 360 rows per slice / 100 per file
-        self.assertEqual(sorted(os.listdir(self.out)), sorted([p['file'] for p in parts] + ['manifest.json', 'verify.ps1']))
+        self.assertEqual(sorted(os.listdir(self.out)), sorted([p['file'] for p in parts] + ['manifest.json'] + EXTRAS))
         # The PowerShell verify script lists every file with its size and hash as they are on disk.
         with open(os.path.join(self.out, 'verify.ps1'), newline='') as f:
             ps = f.read()
@@ -121,7 +159,7 @@ class CliTest(unittest.TestCase):
         self.assertIn('retrying', err)
         m = self.manifest()
         self.assertEqual(m['rows'], 3 * 360)
-        self.assertEqual(sorted(os.listdir(self.out)), sorted([p['file'] for p in self.all_parts(m)] + ['manifest.json', 'verify.ps1']))
+        self.assertEqual(sorted(os.listdir(self.out)), sorted([p['file'] for p in self.all_parts(m)] + ['manifest.json'] + EXTRAS))
 
     def test_resume_after_failure(self):
         lo = mock_splunkd.STATE.now - 3 * 3600
@@ -149,7 +187,7 @@ class CliTest(unittest.TestCase):
         self.assertIn('different settings', str(cm.exception))
         rc, _ = self.run_cli('--earliest', '-1h', '--format', 'jsonl', '--restart')
         self.assertEqual(rc, 0)
-        self.assertTrue(all('.jsonl' in n or n in ('manifest.json', 'verify.ps1') for n in os.listdir(self.out)))
+        self.assertTrue(all('.jsonl' in n or n in ['manifest.json'] + EXTRAS for n in os.listdir(self.out)))
 
     def test_schema_growth_rolls_csv_part(self):
         # Header from the first row only. The newest event in the last hour has

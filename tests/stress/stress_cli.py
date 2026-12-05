@@ -163,7 +163,7 @@ def check_export(out, opts, fmt='csv', fast=False, drop=True, procs=4):
         for res in pool.imap_unordered(_check_slice, jobs):
             problems += res
     listed = {p['file'] for s in m['slices'] for p in s['parts']}
-    extra = [n for n in os.listdir(out) if n not in ('manifest.json', 'verify.ps1') and n not in listed]
+    extra = [n for n in os.listdir(out) if n not in ('manifest.json', 'verify.ps1', 'verify.sh', 'sha256.txt', 'summary.txt') and n not in listed]
     if extra:
         problems.append('files not in manifest: %s' % extra[:5])
     return m, problems
