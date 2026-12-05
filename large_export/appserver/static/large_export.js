@@ -34,7 +34,7 @@
 })(typeof self !== 'undefined' ? self : this, function () {
   'use strict';
 
-  var VERSION = '1.9.0';
+  var VERSION = '1.10.0';
   var CHECKPOINT_VERSION = 2;
   var CHECKPOINT_KEY = 'large_export:checkpoint:v2';
   var INTERNAL_KEEP = { _time: true, _raw: true };
@@ -269,7 +269,9 @@
 
   var NETWORK_PATIENCE_MS = 10 * 60 * 1000;
   var BUSY_PATIENCE_MS = 30 * 60 * 1000;
-  var RESUME_FILE_MS = 30 * 1000;
+  var RESUME_FILE_MS = 30 * 1000;      // longest gap between two writes of the resume file
+  var RESUME_FILE_MIN_MS = 1000;       // shortest gap
+  var SAMPLE_ROWS = 1000, SAMPLE_PARTS = 5;
   var PAGE_TARGET_BYTES = 64 * 1024 * 1024;   // aim for result pages of about this size (as written), far below the ~512 MB a browser can read
   var PROBE_ROWS = 1000;
   var SLICE_LOG_MAX = 10000;
@@ -509,6 +511,113 @@
   /** Fallback: each part is held in memory and downloaded when it is complete. */
   function downloadSinkFactory(doc) {
     return blobSinkFactory(function (name, blob) { saveBlob(doc, name, blob); });
+  }
+
+  /**
+   * Azure Blob storage: every file becomes a block blob in a container (or a
+   * folder in one) named by a SAS URL with create and write permission, e.g.
+   * https://acct.blob.core.windows.net/exports?sv=...&sp=cw...&sig=...
+   * Files are sent in blocks of BLOB_BLOCK bytes and committed when complete,
+   * so a half-written file never appears under its name.
+   * The storage account must allow this Splunk site (a CORS rule).
+   */
+  var BLOB_BLOCK = 8 * 1024 * 1024;
+  function parseBlobUrl(sasUrl) {
+    var m = /^(https?:\/\/[^/?#]+)(\/[^?#]*)?\?([^#]+)$/.exec(String(sasUrl || '').trim());
+    if (!m || !m[2] || m[2] === '/') throw new Error('Paste a SAS URL of a blob container, like https://account.blob.core.windows.net/container?sv=...&sig=... (it needs create and write permission).');
+    if (!/(^|&)sig=/.test(m[3])) throw new Error('The URL has no SAS signature (sig=...). Create a SAS for the container with create and write permission.');
+    return { base: m[1] + m[2].replace(/\/+$/, ''), query: m[3], where: m[1].replace(/^https?:\/\//, '') + m[2].replace(/\/+$/, '') };
+  }
+  function blobError(resp, text, what, name) {
+    var code = /<Code>([^<]*)<\/Code>/.exec(text || '');
+    var hint = resp.status === 403 ? ' The SAS URL may have expired or lack create/write permission.' : resp.status === 404 ? ' Check the container name in the URL.' : '';
+    var err = new Error(what + ' ' + name + ' failed: HTTP ' + resp.status + (code ? ' ' + code[1] : '') + '.' + hint);
+    err.status = resp.status;
+    err.retryable = resp.status >= 500 || resp.status === 429 || resp.status === 408;
+    if (resp.status >= 502 && resp.status <= 504 && !code) err.outage = true;
+    var ra = parseFloat(resp.headers && resp.headers.get && resp.headers.get('Retry-After'));
+    if (ra > 0) err.retryAfterMs = Math.min(ra, 300) * 1000;
+    return err;
+  }
+  function azureSinkFactory(sasUrl, o) {
+    o = o || {};
+    var u = parseBlobUrl(sasUrl);
+    var doFetch = o.fetch || fetch.bind(typeof window !== 'undefined' ? window : globalThis);
+    function url(name, extra) {
+      return u.base + '/' + name.split('/').map(encodeURIComponent).join('/') + '?' + u.query + (extra ? '&' + extra : '');
+    }
+    async function once(method, name, extra, headers, body, what) {
+      var h = { 'x-ms-version': '2021-08-06' };
+      Object.keys(headers || {}).forEach(function (k) { h[k] = headers[k]; });
+      var resp;
+      try {
+        resp = await doFetch(url(name, extra), { method: method, headers: h, body: body, signal: o.signal, credentials: 'omit' });
+      } catch (e) {
+        if (isAbort(e)) throw e;
+        var ne = new Error('Network error while sending ' + name + ' to Azure: ' + e.message);
+        ne.retryable = true;
+        throw ne;
+      }
+      if (resp.ok || (method === 'DELETE' && resp.status === 404)) { try { await resp.arrayBuffer(); } catch (ignore) { /* drained */ } return resp; }
+      var text = '';
+      try { text = await resp.text(); } catch (ignore) { /* no body */ }
+      throw blobError(resp, text, what, name);
+    }
+    function call(method, name, extra, headers, body, what) {
+      return retry(function () { return once(method, name, extra, headers, body, what); }, o.rOpts || { signal: o.signal, log: o.log });
+    }
+    function concat(chunks, size) {
+      var out = new Uint8Array(size), at = 0;
+      for (var i = 0; i < chunks.length; i++) { out.set(chunks[i], at); at += chunks[i].length; }
+      return out;
+    }
+    return {
+      kind: 'azure',
+      where: u.where,
+      /** One write and one delete, without retries, so a wrong URL or a missing CORS rule shows at once. */
+      check: async function (prefix) {
+        var name = (prefix || 'large_export') + '.write-test';
+        try {
+          await once('PUT', name, '', { 'x-ms-blob-type': 'BlockBlob', 'Content-Type': 'text/plain' }, new TextEncoder().encode('test'), 'Writing');
+          await once('DELETE', name, '', {}, undefined, 'Deleting');
+        } catch (e) {
+          if (isAbort(e)) throw e;
+          if (!e.status) throw new Error('Cannot reach the storage account (' + e.message + '). Usually the storage account has no CORS rule for this Splunk site: allow origin ' + (typeof location !== 'undefined' ? location.origin : 'of this site') + ', methods PUT, DELETE and OPTIONS, and headers * (Storage account > Resource sharing (CORS) > Blob service). A content security policy on the Splunk site can also block it.');
+          throw e;
+        }
+      },
+      open: async function (name) {
+        var chunks = [], size = 0, blocks = [];
+        async function putBlock() {
+          var id = btoa('lxblock-' + ('00000' + blocks.length).slice(-6));
+          var data = concat(chunks, size);
+          chunks = []; size = 0;
+          await call('PUT', name, 'comp=block&blockid=' + encodeURIComponent(id), {}, data, 'Sending');
+          blocks.push(id);
+        }
+        return {
+          write: async function (u8) {
+            chunks.push(u8);
+            size += u8.length;
+            if (size >= BLOB_BLOCK) await putBlock();
+          },
+          close: async function () {
+            if (!blocks.length) {
+              var data = concat(chunks, size);
+              chunks = []; size = 0;
+              await call('PUT', name, '', { 'x-ms-blob-type': 'BlockBlob', 'x-ms-blob-content-type': 'application/octet-stream' }, data, 'Sending');
+              return;
+            }
+            if (size) await putBlock();
+            var xml = '<?xml version="1.0" encoding="utf-8"?><BlockList>' + blocks.map(function (id) { return '<Latest>' + id + '</Latest>'; }).join('') + '</BlockList>';
+            await call('PUT', name, 'comp=blocklist', { 'Content-Type': 'application/xml', 'x-ms-blob-content-type': 'application/octet-stream' }, xml, 'Committing');
+          },
+          // Blocks that were sent but never committed are discarded by Azure after 7 days.
+          abort: function () { chunks = []; size = 0; }
+        };
+      },
+      remove: function (name) { return call('DELETE', name, '', {}, undefined, 'Deleting'); }
+    };
   }
 
   /** In-memory sink, used by tests. */
@@ -772,6 +881,12 @@
     var resp;
     // After a Retry-After answer, every request of this export stays away, not only the one that was refused.
     if (this.pausedUntil && Date.now() < this.pausedUntil) await sleep(this.pausedUntil - Date.now(), signal);
+    // An optional cap on requests per second, to be gentle on a shared search head.
+    if (this.minGapMs > 0) {
+      var slot = Math.max(Date.now(), this.nextSlot || 0);
+      this.nextSlot = slot + this.minGapMs;
+      if (slot > Date.now()) await sleep(slot - Date.now(), signal);
+    }
     try {
       resp = await this.fetch(this._url(path, query), init);
     } catch (e) {
@@ -939,8 +1054,10 @@
     try {
       var data = await this.request('GET', 'authorization/roles/' + encodeURIComponent(role), new URLSearchParams({ output_mode: 'json' }), null, signal);
       var c = data.entry[0].content;
-      var jobs = parseInt(c.srchJobsQuota, 10), disk = parseInt(c.srchDiskQuota, 10);
-      return { jobs: isNaN(jobs) ? null : jobs, diskMB: isNaN(disk) ? null : disk };
+      // A role also gets the limits of the roles it inherits from (imported_*); the larger applies.
+      var num = function (a, b) { var x = parseInt(a, 10), y = parseInt(b, 10); return isNaN(x) ? (isNaN(y) ? null : y) : isNaN(y) ? x : Math.max(x, y); };
+      var cum = parseInt(c.cumulativeSrchJobsQuota, 10);
+      return { jobs: num(c.srchJobsQuota, c.imported_srchJobsQuota), diskMB: num(c.srchDiskQuota, c.imported_srchDiskQuota), cumulative: isNaN(cum) || cum <= 0 ? null : cum };
     } catch (e) {
       if (isAbort(e)) throw e;
       return null;
@@ -956,7 +1073,7 @@
 
   /** Saved searches and reports the user can see: [{ name, search, earliest, latest }]. */
   SplunkWebApi.prototype.savedSearches = async function (signal) {
-    var data = await this.request('GET', 'saved/searches', new URLSearchParams({ output_mode: 'json', count: '500', search: 'disabled=0' }), null, signal);
+    var data = await this.request('GET', 'saved/searches', new URLSearchParams({ output_mode: 'json', count: '0', search: 'disabled=0' }), null, signal);
     return ((data && data.entry) || []).map(function (e) {
       var c = e.content || {};
       return { name: e.name, search: c.search || '', earliest: c['dispatch.earliest_time'] || '', latest: c['dispatch.latest_time'] || '' };
@@ -1222,7 +1339,9 @@
     targetRows: 200000,   // rows per slice aimed for by autoSlice
     bom: false,           // CSV/TSV: start each file with a UTF-8 byte order mark (for Excel)
     timeFormat: 'iso',    // _time as Splunk returns it ('iso') or as epoch seconds ('epoch')
-    resumeFile: true      // keep <prefix>_resume.json in the folder while the export is unfinished
+    resumeFile: true,     // keep <prefix>_resume.json in the folder while the export is unfinished
+    maxRequestsPerSec: 0, // cap on requests to Splunk per second (0 = no cap)
+    exportedBy: ''        // shown in <prefix>_summary.txt
   };
 
   function normalizeConfig(cfg) {
@@ -1260,6 +1379,7 @@
         if (!l) return;
         if (l.jobs !== null) out.jobs = Math.max(out.jobs === null ? 0 : out.jobs, l.jobs);
         if (l.diskMB !== null) out.diskMB = Math.max(out.diskMB === null ? 0 : out.diskMB, l.diskMB);
+        if (l.cumulative) out.cumulative = Math.max(out.cumulative || 0, l.cumulative);
       });
     } catch (e) {
       if (isAbort(e)) throw e;
@@ -1267,6 +1387,7 @@
     }
     if (out.jobs === null) return out;
     out.notes.push(['info', 'Signed in as ' + out.username + '. Your role allows ' + out.jobs + ' concurrent search(es)' + (out.diskMB !== null ? ' and ' + out.diskMB.toLocaleString() + ' MB of search results on disk' : '') + '.']);
+    if (out.cumulative) out.notes.push(['info', 'Your role also has a limit of ' + out.cumulative + ' concurrent search(es) shared by everyone with that role, so searches may have to wait when colleagues are busy; the export waits by itself.']);
     if (out.jobs > 0 && !cfg.sid) {
       var per = cfg.countCheck ? 2 : 1;   // the count check runs a second search per slice
       var allowed = Math.max(1, Math.floor((out.jobs - (out.jobs >= 3 ? 1 : 0)) / per));   // one slot is left for your other searches
@@ -1282,12 +1403,23 @@
   async function sampleFields(api, cfg, o) {
     o = o || {};
     var range = await api.resolveRange(cfg.earliest, cfg.latest, o.signal);
-    var t = await runTable(api, {
-      search: normalizeSearch(cfg.search) + ' | head 1000 | fieldsummary maxvals=0 | fields field count',
-      earliest: range.min > 0 ? range.min : undefined, latest: range.max, maxCount: 10000, signal: o.signal, rOpts: o.rOpts
-    });
-    var fi = t.fields.indexOf('field'), ci = t.fields.indexOf('count');
-    return t.rows.map(function (r) { return { field: String(r[fi]), count: parseInt(r[ci], 10) || 0 }; })
+    // 200 results from each fifth of the range, so fields that only occur in
+    // older data are found too (one sample of the newest 1,000 would miss them).
+    var parts = range.min > 0 && range.max - range.min >= 5 ? SAMPLE_PARTS : 1;
+    var step = (range.max - range.min) / parts;
+    var per = Math.ceil(SAMPLE_ROWS / parts);
+    var counts = {};
+    for (var i = 0; i < parts; i++) {
+      var lo = range.min > 0 ? range.min + Math.floor(i * step) : undefined;
+      var hi = i === parts - 1 ? range.max : range.min + Math.floor((i + 1) * step);
+      var t = await runTable(api, {
+        search: normalizeSearch(cfg.search) + ' | head ' + per + ' | fieldsummary maxvals=0 | fields field count',
+        earliest: lo, latest: hi, maxCount: 10000, signal: o.signal, rOpts: o.rOpts
+      });
+      var fi = t.fields.indexOf('field'), ci = t.fields.indexOf('count');
+      t.rows.forEach(function (r) { var f = String(r[fi]); counts[f] = (counts[f] || 0) + (parseInt(r[ci], 10) || 0); });
+    }
+    return Object.keys(counts).map(function (f) { return { field: f, count: counts[f] }; })
       .sort(function (a, b) { return b.count - a.count || (a.field < b.field ? -1 : 1); });
   }
 
@@ -1304,6 +1436,8 @@
    */
   async function runExport(ctx) {
     var api = ctx.api;
+    var rateCfg = (ctx.resumeFrom && ctx.resumeFrom.config) || ctx.config || {};
+    if (rateCfg.maxRequestsPerSec > 0) api.minGapMs = 1000 / rateCfg.maxRequestsPerSec;
     var userLog = ctx.log || function () {};
     var logLines = ctx.writeLog ? [] : null;
     var runStamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\..*$/, '').replace('T', '_');
@@ -1373,6 +1507,9 @@
 
     var cfg2 = state.config;
     parallelNow = cfg2.parallel;
+    if (cfg2.maxRequestsPerSec > 0) {
+      log('info', 'At most ' + cfg2.maxRequestsPerSec + ' request(s) per second are sent to Splunk.');
+    }
     // Checkpoints written before 1.4 have no order: they keep the old behaviour.
     var order = cfg2.order || 'mixed';
     var desc = order === 'newest';
@@ -1394,6 +1531,15 @@
       state.warningCount++;
       if (state.warnings.length < 500) state.warnings.push(msg);
       log('warn', msg);
+    }
+    /** A warning about one slice: the slice is also listed, so it can be exported again on its own. */
+    function warnSlice(sl, msg) {
+      warn(msg);
+      if (!sl || sl.existingSid) return;
+      var ws = state.warnSlices || (state.warnSlices = []);
+      var last = ws[ws.length - 1];
+      if (last && last[0] === sl.earliest && last[1] === sl.latest) return;
+      if (ws.length < 1000) ws.push([sl.earliest, sl.latest]);
     }
 
     function nextGridSlice() {
@@ -1432,18 +1578,22 @@
     // It is written at most every RESUME_FILE_MS, and when the export stops.
     var resumeName = cfg2.prefix + '_resume.json';
     var canResumeFile = cfg2.resumeFile !== false && ctx.sinkFactory.kind !== 'download' && ctx.sinkFactory.kind !== 'memory-noresume';
-    var resumeFileAt = 0, resumeFileBusy = null, resumeFileBroken = false;
+    var resumeFileAt = 0, resumeFileBusy = null, resumeFileBroken = false, resumeFileCost = RESUME_FILE_MS / 20;
     function writeResumeFile(force) {
       if (!canResumeFile || resumeFileBroken) return Promise.resolve();
       var now = Date.now();
-      if (!force && now - resumeFileAt < (ctx.resumeFileMs === undefined ? RESUME_FILE_MS : ctx.resumeFileMs)) return Promise.resolve();
+      // Written often while that is cheap: the gap is 20 times what the last write took, between 1 and 30 seconds.
+      var gap = ctx.resumeFileMs !== undefined ? ctx.resumeFileMs : Math.min(RESUME_FILE_MS, Math.max(RESUME_FILE_MIN_MS, resumeFileCost * 20));
+      if (!force && now - resumeFileAt < gap) return Promise.resolve();
       if (resumeFileBusy) return force ? resumeFileBusy.then(function () { return writeResumeFile(true); }) : resumeFileBusy;
       resumeFileAt = now;
       var text = JSON.stringify(state);
       resumeFileBusy = withTimeout((async function () {
+        var t0 = Date.now();
         var rs = await ctx.sinkFactory.open(resumeName);
         await rs.write(new TextEncoder().encode(text));
         await rs.close();
+        resumeFileCost = Date.now() - t0;
       })(), 30000, 'Writing the resume file').catch(function (e) {
         if (!resumeFileBroken) log('warn', 'Could not write ' + resumeName + ' (' + e.message + '). The export continues; Resume in this browser still works.');
         resumeFileBroken = true;
@@ -1644,9 +1794,9 @@
           reuseSid = null;
           continue;
         }
-        if (truncated) warn(label + ' may be truncated (' + total.toLocaleString() + ' results, max_count=' + cfg2.maxCount + ', finalized=' + finalized + '). Use a smaller slice or raise max_count.');
+        if (truncated) warnSlice(s, label + ' may be truncated (' + total.toLocaleString() + ' results, max_count=' + cfg2.maxCount + ', finalized=' + finalized + '). Use a smaller slice or raise max_count.');
         if (skip > 0 && !res.reused) {
-          warn(label + ': the original job expired, so the slice was re-run and its first ' + skip.toLocaleString() + ' rows skipped. This is exact only if the search returns rows in a stable order.');
+          warnSlice(s, label + ': the original job expired, so the slice was re-run and its first ' + skip.toLocaleString() + ' rows skipped. This is exact only if the search returns rows in a stable order.');
         }
 
         log('info', label + ': ' + total.toLocaleString() + ' results' + (skip ? ' (resuming at row ' + skip.toLocaleString() + ')' : ''));
@@ -1686,10 +1836,10 @@
             // restart). Re-run the slice and carry on from the same row.
             if (e.status !== 404 || !res.owned || recoveries >= 3) throw e;
             recoveries++;
-            warn(label + ': the search job disappeared at row ' + offset.toLocaleString() + ' (' + e.message + '); re-running the slice and skipping the rows already written. This is exact only if the search returns rows in a stable order.');
+            warnSlice(s, label + ': the search job disappeared at row ' + offset.toLocaleString() + ' (' + e.message + '); re-running the slice and skipping the rows already written. This is exact only if the search returns rows in a stable order.');
             res = await dispatchSlice(s);
             var newTotal = parseInt(res.job.resultCount, 10) || 0;
-            if (newTotal !== total) warn(label + ': the re-run returned ' + newTotal.toLocaleString() + ' results instead of ' + total.toLocaleString() + '.');
+            if (newTotal !== total) warnSlice(s, label + ': the re-run returned ' + newTotal.toLocaleString() + ' results instead of ' + total.toLocaleString() + '.');
             total = newTotal;
             cursor = { offset: offset, sid: res.sid };
             continue;
@@ -1699,7 +1849,7 @@
             log('warn', 'A page of results was too large for the browser to read (over about 500 MB), so rows per request are now ' + api.maxPage.toLocaleString() + '. Set a smaller "Rows per request" to avoid the wasted downloads.');
           }
           if (!page.rows.length) {
-            warn(label + ': Splunk returned no rows at offset ' + offset + ' of ' + total + ' (an empty response; a single event over about 500 MB also causes this); continuing with next slice');
+            warnSlice(s, label + ': Splunk returned no rows at offset ' + offset + ' of ' + total + ' (an empty response; a single event over about 500 MB also causes this); continuing with next slice');
             complete = false;
             break;
           }
@@ -1741,11 +1891,11 @@
             countChecks.run++;
             if (complete && counted !== total) {
               countChecks.mismatches++;
-              warn(label + ': exported ' + total.toLocaleString() + ' rows, but an independent count of the same slice found ' + counted.toLocaleString() + '.');
+              warnSlice(s, label + ': exported ' + total.toLocaleString() + ' rows, but an independent count of the same slice found ' + counted.toLocaleString() + '.');
             }
           } catch (e) {
             if (isAbort(e)) throw e;
-            warn(label + ': the count check could not run (' + e.message + ').');
+            warnSlice(s, label + ': the count check could not run (' + e.message + ').');
           }
         }
         if (res.owned) api.deleteJob(res.sid).catch(function () {});
@@ -1820,6 +1970,10 @@
         return d;
       }),
       sliceDetailComplete: !state.sliceLogCut,
+      // Slices that produced a warning, so they can be exported again on their own.
+      slicesWithWarnings: (state.warnSlices || []).map(function (w) { return { earliest: w[0], latest: w[1] }; }),
+      exportedBy: cfg2.exportedBy || null,
+      destination: ctx.sinkFactory.where || null,
       rows: committedRows,
       bytes_uncompressed: committedBytes,
       parts: state.parts.map(function (p, i) {
@@ -1835,35 +1989,37 @@
     var ms = await ctx.sinkFactory.open(cfg2.prefix + '_manifest.json');
     await ms.write(new TextEncoder().encode(JSON.stringify(manifest, null, 2) + '\n'));
     await ms.close();
-    // A PowerShell script that checks the files without the app. A convenience:
-    // if it cannot be saved (some policies block script files) the export still succeeds.
-    try {
-      await withTimeout((async function () {
-        var vname = cfg2.prefix + '_verify.ps1';
-        var vs = await ctx.sinkFactory.open(vname);
-        await vs.write(new TextEncoder().encode(buildVerifyScript(vname, manifest.parts.map(function (p, i) {
-          return { file: p.file, rows: p.rows, bytes: p.bytes !== undefined ? p.bytes : (state.parts[i][2] || undefined), sha256: p.sha256 };
-        }), { exportId: manifest.exportId, finishedAt: manifest.finishedAt, partPattern: cfg2.prefix + '_part*' })));
-        await vs.close();
-      })(), 30000, 'Writing the verify script');
-      log('info', 'Saved ' + cfg2.prefix + '_verify.ps1: run it in PowerShell to check that every file is present and matches its checksum.');
-    } catch (e) {
-      if (isAbort(e)) throw e;
-      log('warn', 'Could not save the PowerShell verify script (' + e.message + '). The export itself is complete; "Verify a folder" still works.');
-    }
-    // The same checksums in the format of "sha256sum -c" / "shasum -a 256 -c" (Linux, macOS, Git Bash).
-    if (cfg2.hash && manifest.parts.length) {
+    // Files that describe or check the export. Conveniences: if one cannot be
+    // saved (some policies block script files) the export still succeeds.
+    async function writeAux(name, text, what) {
       try {
         await withTimeout((async function () {
-          var cs = await ctx.sinkFactory.open(cfg2.prefix + '_sha256.txt');
-          await cs.write(new TextEncoder().encode(manifest.parts.map(function (p) { return p.sha256 + '  ' + p.file + '\n'; }).join('')));
-          await cs.close();
-        })(), 30000, 'Writing the checksum file');
+          var f = await ctx.sinkFactory.open(name);
+          await f.write(new TextEncoder().encode(text));
+          await f.close();
+        })(), 30000, 'Writing ' + what);
+        return true;
       } catch (e) {
         if (isAbort(e)) throw e;
-        log('warn', 'Could not save ' + cfg2.prefix + '_sha256.txt (' + e.message + ').');
+        log('warn', 'Could not save ' + name + ' (' + e.message + '). The export itself is complete.');
+        return false;
       }
     }
+    var checkList = manifest.parts.map(function (p, i) {
+      return { file: p.file, rows: p.rows, bytes: p.bytes !== undefined ? p.bytes : (state.parts[i][2] || undefined), sha256: p.sha256 };
+    });
+    var scriptInfo = { exportId: manifest.exportId, finishedAt: manifest.finishedAt, partPattern: cfg2.prefix + '_part*' };
+    // PowerShell (Windows) and sh (Linux, macOS, Git Bash): every file present, right size, right SHA-256.
+    var ps1 = cfg2.prefix + '_verify.ps1', sh = cfg2.prefix + '_verify.sh';
+    var okPs = await writeAux(ps1, buildVerifyScript(ps1, checkList, scriptInfo), 'the verify script');
+    var okSh = await writeAux(sh, buildVerifyShScript(sh, checkList, scriptInfo), 'the verify script');
+    if (okPs || okSh) log('info', 'Saved ' + [okPs ? ps1 + ' (PowerShell)' : '', okSh ? sh + ' (sh)' : ''].filter(Boolean).join(' and ') + ': run either to check that every file is present and matches its checksum.');
+    // The same checksums in the format of "sha256sum -c" / "shasum -a 256 -c".
+    if (cfg2.hash && manifest.parts.length) {
+      await writeAux(cfg2.prefix + '_sha256.txt', manifest.parts.map(function (p) { return p.sha256 + '  ' + p.file + '\n'; }).join(''), 'the checksum file');
+    }
+    // A plain-text summary for whoever receives the data.
+    await writeAux(cfg2.prefix + '_summary.txt', buildSummary(manifest, cfg2), 'the summary');
     // The export is complete: the resume file must not outlive it.
     if (canResumeFile && resumeFileAt) {
       try {
@@ -1889,6 +2045,110 @@
   // Splunk, that every file is present and has the recorded size and SHA-256.
   // (tools/splunk_export.py writes the same script; keep the two in step.)
   // ------------------------------------------------------------------
+
+  /**
+   * The same check as a POSIX sh script, for Linux, macOS and Git Bash. Uses
+   * sha256sum, or shasum -a 256 on macOS. (tools/splunk_export.py writes the
+   * same script; keep the two in step.)
+   */
+  function buildVerifyShScript(scriptName, parts, info) {
+    info = info || {};
+    var rows = 0;
+    var list = parts.map(function (p) {
+      rows += p.rows || 0;
+      return [p.file, p.bytes === undefined || p.bytes === null ? '-' : String(p.bytes), p.sha256 || '-', String(p.rows || 0)].join('\t');
+    });
+    return [
+      '#!/bin/sh',
+      '# Large Export: verify this export.',
+      '#',
+      '# Checks that every exported file is in this folder, has the recorded size',
+      '# and the recorded SHA-256 checksum. Needs sh and sha256sum (Linux, Git Bash)',
+      '# or shasum (macOS).',
+      '#',
+      '# Run it in the export folder:   sh ' + scriptName,
+      '# Exit code: 0 = everything matches, 1 = something is missing or different.',
+      '#',
+      '# Export:   ' + (info.exportId || '-'),
+      '# Finished: ' + (info.finishedAt || '-'),
+      '# Files:    ' + parts.length + '   Rows: ' + rows,
+      'cd "$(dirname "$0")" || exit 1',
+      'if command -v sha256sum >/dev/null 2>&1; then sha() { sha256sum "$1" | cut -d " " -f 1; }',
+      'elif command -v shasum >/dev/null 2>&1; then sha() { shasum -a 256 "$1" | cut -d " " -f 1; }',
+      'else sha() { echo -; }; echo "sha256sum or shasum not found: checking presence and size only"; fi',
+      'tab=$(printf "\\t")',
+      'ok=0; missing=0; wrong_size=0; wrong_hash=0; not_hashed=0; extra=0; listed="|"',
+      'while IFS="$tab" read -r name size hash rows; do',
+      '    [ -n "$name" ] || continue',
+      '    listed="$listed$name|"',
+      '    if [ ! -f "$name" ]; then echo "MISSING      $name"; missing=$((missing + 1)); continue; fi',
+      '    if [ "$size" != "-" ]; then',
+      '        len=$(wc -c < "$name" | tr -d " ")',
+      '        if [ "$len" != "$size" ]; then echo "WRONG SIZE   $name  ($len bytes, expected $size)"; wrong_size=$((wrong_size + 1)); continue; fi',
+      '    fi',
+      '    if [ "$hash" != "-" ]; then',
+      '        actual=$(sha "$name")',
+      '        if [ "$actual" = "-" ]; then not_hashed=$((not_hashed + 1))',
+      '        elif [ "$actual" != "$hash" ]; then echo "WRONG HASH   $name  ($actual, expected $hash)"; wrong_hash=$((wrong_hash + 1)); continue; fi',
+      '    else',
+      '        not_hashed=$((not_hashed + 1))',
+      '    fi',
+      '    ok=$((ok + 1))',
+      "done <<'LX_FILE_LIST'"
+    ].concat(list, [
+      'LX_FILE_LIST',
+      info.partPattern ? 'for f in ' + info.partPattern + '; do' : 'for f in; do',
+      '    [ -f "$f" ] || continue',
+      '    case "$listed" in *"|$f|"*) ;; *) echo "EXTRA        $f  (not part of this export)"; extra=$((extra + 1)) ;; esac',
+      'done',
+      'echo',
+      'echo "' + parts.length + ' file(s) listed: $ok OK, $missing missing, $wrong_size wrong size, $wrong_hash wrong checksum."',
+      'if [ "$not_hashed" -gt 0 ]; then echo "$not_hashed file(s) had no checksum to compare (size checked only)."; fi',
+      'if [ "$extra" -gt 0 ]; then echo "$extra other file(s) look like part files but are not in the list."; fi',
+      'if [ $((missing + wrong_size + wrong_hash)) -eq 0 ]; then echo "RESULT: OK"; exit 0; fi',
+      'echo "RESULT: FAILED"',
+      'exit 1',
+      ''
+    ]).join('\n');
+  }
+
+  /** <prefix>_summary.txt: what was exported, when and by whom, in plain text. */
+  function buildSummary(m, cfg) {
+    var bytes = m.parts.reduce(function (a, p) { return a + (p.bytes || 0); }, 0);
+    var secs = (Date.parse(m.finishedAt) - Date.parse(m.startedAt)) / 1000;
+    var iso = function (t) { return new Date(t * 1000).toISOString().replace('.000Z', 'Z'); };
+    var lines = [
+      'Large Export ' + m.version + ': export summary',
+      '',
+      'Export ID:     ' + (m.exportId || '-'),
+      'Exported by:   ' + (m.exportedBy || '(not recorded)'),
+      'Started:       ' + m.startedAt,
+      'Finished:      ' + m.finishedAt + (isFinite(secs) ? '  (' + formatDuration(secs) + ' in total, pauses included)' : ''),
+      m.sid ? 'Search job:    ' + m.sid : 'Search:        ' + String(m.search || '').replace(/\s*\n\s*/g, ' '),
+      m.sid ? null : 'App context:   ' + (cfg.app || '-'),
+      m.range ? 'Time range:    ' + iso(m.range.earliest) + '  to  ' + iso(m.range.latest) + '  (UTC; earliest included, latest excluded)' : null,
+      m.range ? 'As entered:    ' + (m.earliest || '-') + '  to  ' + (m.latest || '-') : null,
+      'Rows:          ' + m.rows.toLocaleString('en-US'),
+      'Files:         ' + m.parts.length + '  (' + formatBytes(bytes) + ' on disk, ' + formatBytes(m.bytes_uncompressed) + ' uncompressed)',
+      'Format:        ' + m.format + (m.gzip ? ', gzip' : '') + (cfg.bom ? ', UTF-8 byte order mark' : '') + (cfg.timeFormat === 'epoch' ? ', _time in epoch seconds' : '') + (m.order ? ', ' + m.order + ' first' : ''),
+      m.destination ? 'Uploaded to:   ' + m.destination : null,
+      'Warnings:      ' + (m.warningCount || 0) + (m.warningCount ? '  (listed in ' + cfg.prefix + '_manifest.json)' : ''),
+      '',
+      'Files in this export:'
+    ].concat([
+      ['_part*', 'the data'],
+      ['_manifest.json', 'rows, size and SHA-256 of every file, the settings, any warnings'],
+      ['_verify.ps1', 'checks every file (Windows PowerShell)'],
+      ['_verify.sh', 'checks every file (Linux, macOS, Git Bash)'],
+      m.checksum ? ['_sha256.txt', 'checksums for sha256sum -c'] : null,
+      ['_log_*.txt', 'the log of each run']
+    ].filter(Boolean).map(function (f) { return '  ' + (cfg.prefix + f[0] + '                ').slice(0, cfg.prefix.length + 16) + f[1]; }), [
+      '',
+      'To check the files: powershell -ExecutionPolicy Bypass -File .\\' + cfg.prefix + '_verify.ps1   or   sh ' + cfg.prefix + '_verify.sh',
+      ''
+    ]);
+    return lines.filter(function (l) { return l !== null; }).join('\n');
+  }
 
   /** scriptName: the file name it is saved under; parts: [{ file, bytes?, sha256?, rows }]; partPattern: wildcard for "extra file" detection, or ''. */
   function buildVerifyScript(scriptName, parts, info) {
@@ -2109,7 +2369,7 @@
     entries.forEach(function (e) {
       if (known[e.name]) return;
       var ours = prefixes.some(function (pre) { return e.name.indexOf(pre) === 0; });
-      if (/\.crswap$/.test(e.name) || (ours && !/_log_[0-9_]+\.txt$/.test(e.name) && !/_(verify\.ps1|sha256\.txt|resume\.json)$/.test(e.name))) res.extras.push(e.name);
+      if (/\.crswap$/.test(e.name) || (ours && !/_log_[0-9_]+\.txt$/.test(e.name) && !/_(verify\.ps1|verify\.sh|sha256\.txt|summary\.txt|resume\.json)$/.test(e.name))) res.extras.push(e.name);
     });
     res.ok = res.problems.length === 0;
     return res;
@@ -2137,7 +2397,8 @@
       if (m.type !== 'run' || controller) return;
       formKey = m.api.formKey;
       controller = new AbortController();
-      var sinkFactory = m.dir ? directorySinkFactory(m.dir) : blobSinkFactory(function (name, blob) { post({ type: 'file', name: name, blob: blob }); });
+      var sinkFactory = m.azure ? azureSinkFactory(m.azure, { signal: controller.signal, log: function (level, msg) { post({ type: 'log', level: level, msg: msg }); } })
+        : m.dir ? directorySinkFactory(m.dir) : blobSinkFactory(function (name, blob) { post({ type: 'file', name: name, blob: blob }); });
       runExport({
         api: new SplunkWebApi({ base: m.api.base, app: m.api.app, formKey: function () { return formKey; } }),
         sinkFactory: sinkFactory, config: m.config, resumeFrom: m.resumeFrom, signal: controller.signal, writeLog: true,
@@ -2224,7 +2485,7 @@
       };
       if (h.signal) h.signal.addEventListener('abort', onAbort);
       try {
-        worker.postMessage({ type: 'run', config: job.config, resumeFrom: job.resumeFrom, api: job.api, dir: job.dir || null });
+        worker.postMessage({ type: 'run', config: job.config, resumeFrom: job.resumeFrom, api: job.api, dir: job.dir || null, azure: job.azure || null });
       } catch (e) {
         // e.g. the folder handle cannot be passed to a worker
         var err = new Error(e.message);
@@ -2356,12 +2617,16 @@
     '  <div class="lx-resume" hidden></div>',
     '  <div class="lx-profiles"><label>Saved settings <select class="lx-profile"><option value="">(none)</option></select></label>',
     '    <button class="btn lx-profile-save" title="Save the current form under a name.">Save as...</button>',
-    '    <button class="btn lx-profile-delete">Delete</button></div>',
+    '    <button class="btn lx-profile-delete">Delete</button>',
+    '    <button class="btn lx-settings-export" title="Save the saved settings, the queue and the export history to a file, to move them to another browser or computer.">Export settings...</button>',
+    '    <button class="btn lx-settings-import" title="Add saved settings, queue entries and export history from a file made with Export settings.">Import settings...</button>',
+    '    <input type="file" class="lx-settings-file" accept=".json,application/json" hidden></div>',
     '  <fieldset class="lx-section"><legend>What to export</legend>',
     '    <div class="lx-row"><label><input type="radio" name="lx-mode" value="search" checked> Run a search</label>',
     '      <label><input type="radio" name="lx-mode" value="sid"> Results of an existing job (SID)</label></div>',
     '    <div class="lx-mode-search">',
     '      <div class="lx-row lx-saved-row"><button class="btn lx-saved-load" title="Fill the form from one of your saved searches or reports.">Load a saved search...</button>',
+    '        <input class="lx-saved-filter" hidden placeholder="Filter by name or search" aria-label="Filter the saved searches">',
     '        <select class="lx-saved" hidden aria-label="Saved searches"></select></div>',
     '      <label class="lx-block">Search (SPL)<textarea name="search" rows="4" spellcheck="false" placeholder="index=main sourcetype=access_combined | fields _time host status uri"></textarea></label>',
     '      <div class="lx-grid">',
@@ -2404,6 +2669,7 @@
     '      <label>Rows per request<input name="pageSize" type="number" min="1" value="50000"></label>',
     '      <label>Requests in flight<input name="pageParallel" type="number" min="1" max="6" value="3"></label>',
     '      <label>File name prefix<input name="prefix" value=""></label>',
+    '      <label title="Cap on the requests sent to Splunk per second, to be gentle on a busy search head. 0 = no cap.">Max requests per second<input name="maxRequestsPerSec" type="number" min="0" step="0.5" value="0"></label>',
     '      <label title="How the _time column is written.">_time format<select name="timeFormat"><option value="iso">Date and time (as Splunk returns it)</option><option value="epoch">Epoch seconds</option></select></label>',
     '    </div>',
     '    <label class="lx-block">Fields (optional, comma-separated: fixes the column order and drops everything else)<input name="fieldList" placeholder="_time, host, source, _raw"></label>',
@@ -2415,19 +2681,28 @@
     '    <label class="lx-check"><input type="checkbox" name="notify" checked> Show a desktop notification when the export finishes or stops while this tab is in the background</label>',
     '    <label class="lx-check"><input type="checkbox" name="dropInternal" checked> Drop internal fields (_bkt, _cd, _si, ...) except _time and _raw</label>',
     '  </fieldset>',
+    '  <fieldset class="lx-section lx-azure"><legend>Upload to Azure Blob storage (optional)</legend>',
+    '    <label class="lx-block" title="Not saved anywhere: paste it again to resume an upload.">Container SAS URL (needs create and write permission)<input class="lx-azure-url" type="password" autocomplete="off" spellcheck="false" placeholder="https://account.blob.core.windows.net/container?sv=...&amp;sig=..."></label>',
+    '    <div class="lx-hint">Files go straight to the container instead of a folder. The storage account needs a CORS rule that allows this Splunk site (methods PUT, DELETE, OPTIONS; headers *).</div>',
+    '    <div class="lx-row"><button class="btn lx-start-azure">Upload to Azure &amp; start</button></div>',
+    '  </fieldset>',
+    '  <div class="lx-actions lx-when"><label title="Leave empty to start at once. The tab must stay open until then.">Start at (this computer\'s time, optional) <input type="datetime-local" class="lx-start-at"></label></div>',
     '  <div class="lx-actions">',
     '    <button class="btn btn-primary lx-start-folder">Choose folder &amp; start</button>',
     '    <button class="btn lx-start-dl">Start (download parts)</button>',
     '    <button class="btn lx-stop" disabled>Pause</button>',
     '    <button class="btn lx-estimate" title="Counts the events and samples their size. Runs one search over the whole range.">Estimate</button>',
     '    <button class="btn lx-verify" title="Checks the files of a finished export against its manifest.">Verify a folder</button>',
-    '    <button class="btn lx-resume-folder" title="Continue an unfinished export from the resume file in its folder: after clearing browser data, or on another computer.">Resume from a folder</button>',
+    '    <button class="btn lx-resume-folder" title="Continue an unfinished export from its resume file (*_resume.json): after clearing browser data, or on another computer.">Resume from a folder</button>',
+    '    <input type="file" class="lx-resume-file" accept=".json,application/json" hidden>',
     '  </div>',
     '  <div class="lx-actions lx-queue-actions">',
     '    <button class="btn lx-queue-add" title="Put the current form in the queue. Give each export its own file name prefix.">Add to queue</button>',
     '    <button class="btn lx-queue-run" disabled>Run queue</button>',
+    '    <label class="lx-check lx-inline"><input type="checkbox" class="lx-queue-continue"> If one fails, go on with the next</label>',
     '  </div>',
     '  <div class="lx-queue" hidden></div>',
+    '  <div class="lx-redo" hidden></div>',
     '  <div class="lx-hint">Keep this tab open while the export runs. It may be in the background, but if Edge puts tabs to sleep, add this Splunk site under Settings &gt; System and performance &gt; "Never put these sites to sleep".</div>',
     '  <div class="lx-status" hidden>',
     '    <div class="lx-bar"><div class="lx-bar-fill"></div></div>',
@@ -2550,7 +2825,8 @@
         fieldList: field('fieldList').value.split(',').map(function (s) { return s.trim(); }).filter(Boolean),
         hash: field('hash').checked,
         bom: field('bom').checked,
-        timeFormat: field('timeFormat').value
+        timeFormat: field('timeFormat').value,
+        maxRequestsPerSec: Math.max(0, parseFloat(field('maxRequestsPerSec').value) || 0)
       };
       if (sidMode) {
         cfg.sid = field('sid').value.trim();
@@ -2579,7 +2855,9 @@
       btnStop.disabled = !running;
       btnEstimate.disabled = running;
       btnVerify.disabled = running || !hasFolderApi;
-      $('.lx-resume-folder').disabled = running || !hasFolderApi;
+      $('.lx-resume-folder').disabled = running;
+      $('.lx-start-azure').disabled = running;
+      $('.lx-settings-import').disabled = running;
       $('.lx-queue-add').disabled = running && !queueRunning;
       $('.lx-queue-run').disabled = running || !hasFolderApi || !loadQueue().length;
       $('.lx-fields-pick').disabled = running;
@@ -2604,6 +2882,14 @@
         b1.textContent = 'Resume into folder';
         b1.addEventListener('click', function () { start('folder', cp); });
         resumeEl.appendChild(b1);
+      }
+      if (loadDest() === 'azure') {
+        var bz = doc.createElement('button');
+        bz.className = 'btn btn-primary';
+        bz.textContent = 'Resume upload to Azure';
+        bz.title = 'Paste the container SAS URL in "Upload to Azure Blob storage" first.';
+        bz.addEventListener('click', function () { start('azure', cp); });
+        resumeEl.appendChild(bz);
       }
       var b2 = doc.createElement('button');
       b2.className = 'btn';
@@ -2662,7 +2948,7 @@
           cfg = readConfig();
           if (cfg.gzip && !hasGzip) cfg.gzip = false;
           var old = checkpoints.load();
-          if (old && !win.confirm('Starting a new export discards the unfinished one. Continue?')) return false;
+          if (old && !o.noConfirm && !win.confirm('Starting a new export discards the unfinished one. Continue?')) return false;
           if (old && old.resume && old.resume.sid) makeApi(old.config.app).deleteJob(old.resume.sid).catch(function () {});
           if (old) cleanupJobs(makeApi(old.config.app), old.exportId, null);
           saveSettings();
@@ -2679,10 +2965,25 @@
           await checkFolderWritable(dir);
           folders.set(dir);
         }
+        var azureUrl = null, azureSink = null;
+        if (kind === 'azure') {
+          azureUrl = $('.lx-azure-url').value.trim();
+          if (!azureUrl) throw new Error(resumeFrom ? 'Paste the container SAS URL under "Upload to Azure Blob storage" to resume the upload. It is not saved in the browser.' : 'Paste a container SAS URL under "Upload to Azure Blob storage".');
+          parseBlobUrl(azureUrl);
+        }
         controller = new AbortController();
         setRunning(true);
         logEl.textContent = '';
+        hideRedo();
         if (reused) log('info', 'Continuing in the same folder ("' + dir.name + '").');
+        await waitForStartTime(controller.signal);
+        if (kind === 'azure') {
+          azureSink = azureSinkFactory(azureUrl, { signal: controller.signal, log: log });
+          log('info', 'Checking that the container accepts files...');
+          await azureSink.check((resumeFrom ? resumeFrom.config : cfg).prefix);
+          log('info', 'Uploading to ' + azureSink.where + '.');
+        }
+        saveDest(kind);
         win.onbeforeunload = function () { return 'An export is running.'; };
 
         var app = resumeFrom ? resumeFrom.config.app : cfg.app;
@@ -2692,6 +2993,7 @@
             var pf = await preflight(makeApi(app), cfg, controller.signal);
             pf.notes.forEach(function (n) { log(n[0], n[1]); });
             cfg.parallel = pf.parallel;
+            if (pf.username) cfg.exportedBy = pf.username;
           } catch (e) { if (isAbort(e)) throw e; }
         }
         var manifest;
@@ -2700,7 +3002,7 @@
           try {
             log('info', 'Running in a background worker.');
             manifest = await runInWorker(worker, {
-              config: cfg, resumeFrom: resumeFrom, dir: dir,
+              config: cfg, resumeFrom: resumeFrom, dir: dir, azure: azureUrl,
               api: { base: opts.base || splunkWebBase(win.location), app: app, formKey: csrfToken(doc) }
             }, {
               checkpoints: checkpoints, log: log, onProgress: onProgress, signal: controller.signal,
@@ -2716,18 +3018,21 @@
           log('info', 'Running on the page (no background worker available). Keep this tab visible for best speed.');
           manifest = await runExport({
             api: makeApi(app),
-            sinkFactory: dir ? directorySinkFactory(dir) : (opts.downloadSinkFactory || downloadSinkFactory)(doc),
+            sinkFactory: azureSink || (dir ? directorySinkFactory(dir) : (opts.downloadSinkFactory || downloadSinkFactory)(doc)),
             config: cfg, resumeFrom: resumeFrom, writeLog: true,
             checkpoints: checkpoints, signal: controller.signal, log: log, onProgress: onProgress
           });
         }
         folders.clear();
-        rememberLast(resumeFrom ? resumeFrom.config : cfg, manifest);
+        saveDest(null);
+        rememberLast(resumeFrom ? resumeFrom.config : cfg, manifest, resumeFrom ? '' : profileSel.value);
+        showRedo(resumeFrom ? resumeFrom.config : cfg, manifest);
         if (manifest.warnings.length) log('warn', manifest.warnings.length + ' warning(s); see the manifest file.');
         announce('Done', manifest.rows.toLocaleString() + ' rows in ' + manifest.parts.length + ' file(s)' + (manifest.warnings.length ? ', ' + manifest.warnings.length + ' warning(s)' : '') + '.');
         return true;
       } catch (e) {
-        if (isAbort(e) && !controller) log('warn', 'Cancelled.');
+        if (isAbort(e) && waitingForStart) log('warn', 'Cancelled before the start time.');
+        else if (isAbort(e) && !controller) log('warn', 'Cancelled.');
         else if (isAbort(e)) { log('warn', 'Paused. Everything up to the last completed file is saved; use Resume to continue.'); announce('Paused', 'Use Resume to continue.'); }
         else {
           log('error', e.message || String(e));
@@ -2735,7 +3040,19 @@
           if (saved) log('info', 'Progress saved; you can resume.');
           if (controller) announce('Stopped', (e.message || String(e)).slice(0, 200) + (saved ? ' Progress is saved; use Resume.' : ''));
         }
+        // Downloaded parts have no folder to keep a resume file in: download it, so the
+        // export can be continued in another browser or after browser data is cleared.
+        if (kind === 'download' && !waitingForStart) {
+          try {
+            var st = checkpoints.load();
+            if (st && st.config) {
+              saveBlob(doc, st.config.prefix + '_resume.json', new Blob([JSON.stringify(st)], { type: 'application/json' }));
+              log('info', 'Downloaded ' + st.config.prefix + '_resume.json. Keep it with the parts: "Resume from a file" continues the export from it, also in another browser.');
+            }
+          } catch (ignore) { /* optional */ }
+        }
       } finally {
+        waitingForStart = false;
         if (awake && awake.release) awake.release();
         win.onbeforeunload = null;
         controller = null;
@@ -2746,10 +3063,88 @@
       return false;
     }
 
+    // ---- where the unfinished export is going (folder, download, azure) ----
+    var DEST_KEY = 'large_export:dest:v1';
+    function loadDest() { try { return win.localStorage.getItem(DEST_KEY) || ''; } catch (e) { return ''; } }
+    function saveDest(kind) { try { if (kind) win.localStorage.setItem(DEST_KEY, kind); else win.localStorage.removeItem(DEST_KEY); } catch (ignore) { /* optional */ } }
+
+    // ---- start at a set time ----
+    var waitingForStart = false;
+    async function waitForStartTime(signal) {
+      var v = $('.lx-start-at').value;
+      if (!v) return;
+      var at = new Date(v).getTime();
+      if (!(at > Date.now())) return;
+      waitingForStart = true;
+      log('info', 'Waiting until ' + new Date(at).toLocaleString() + ' to start. Keep this tab open (it may be in the background) and the computer awake; Pause cancels.');
+      statusEl.hidden = false;
+      while (Date.now() < at) {
+        statsEl.textContent = 'Starts in ' + formatDuration(Math.ceil((at - Date.now()) / 1000)) + '.';
+        // Short steps: timers in a background tab can be late, and the clock may jump after sleep.
+        await sleep(Math.min(15000, Math.max(100, at - Date.now())), signal);
+      }
+      waitingForStart = false;
+      statsEl.textContent = '';
+      log('info', 'Starting now.');
+    }
+
+    // ---- slices with warnings: export them again on their own ----
+    var redoEl = $('.lx-redo');
+    function hideRedo() { redoEl.hidden = true; redoEl.innerHTML = ''; }
+    function redoSnapshot(cfg, w, k) {
+      var snap = snapshot();
+      snap.sidMode = false;
+      snap.search = cfg.search;
+      snap.app = cfg.app;
+      snap.earliest = String(w.earliest);
+      snap.latest = String(w.latest);
+      snap.slice = '0';
+      snap.autoSlice = false;
+      snap.prefix = cfg.prefix + '_redo' + k;
+      return snap;
+    }
+    function queueRedo(snaps) {
+      var q = loadQueue();
+      var have = {};
+      q.forEach(function (it) { have[it.prefix] = true; });
+      var added = snaps.filter(function (sn) { return !have[sn.prefix]; });
+      saveQueue(q.concat(added));
+      log('info', added.length + ' slice(s) added to the queue as separate exports (prefix ' + (added[0] ? added[0].prefix.replace(/\d+$/, 'N') : '-') + '). Run the queue to export them again.');
+    }
+    function showRedo(cfg, manifest) {
+      hideRedo();
+      var list = (manifest && manifest.slicesWithWarnings) || [];
+      if (!list.length || !cfg || !cfg.search) return;
+      redoEl.hidden = false;
+      var head = doc.createElement('div');
+      head.textContent = list.length + ' slice(s) had warnings. Each can be exported again on its own, into new files:';
+      redoEl.appendChild(head);
+      list.slice(0, 20).forEach(function (w, i) {
+        var row = doc.createElement('div');
+        row.className = 'lx-redo-item';
+        var t = doc.createElement('span');
+        t.textContent = utcText(new Date(w.earliest * 1000)) + ' to ' + utcText(new Date(w.latest * 1000)) + ' ';
+        row.appendChild(t);
+        var b = doc.createElement('button');
+        b.className = 'btn';
+        b.textContent = 'Add to queue';
+        b.addEventListener('click', function () { queueRedo([redoSnapshot(cfg, w, i + 1)]); b.disabled = true; });
+        row.appendChild(b);
+        redoEl.appendChild(row);
+      });
+      if (list.length > 1) {
+        var all = doc.createElement('button');
+        all.className = 'btn lx-redo-all';
+        all.textContent = 'Add all ' + list.length + ' to the queue';
+        all.addEventListener('click', function () { queueRedo(list.map(function (w, i) { return redoSnapshot(cfg, w, i + 1); })); all.disabled = true; });
+        redoEl.appendChild(all);
+      }
+    }
+
     // ---- remembered settings and links from elsewhere -----------------
     var SETTINGS_KEY = 'large_export:settings:v1';
     var SETTING_FIELDS = ['search', 'earliest', 'latest', 'slice', 'parallel', 'app', 'maxCount', 'timeZone', 'searchMode', 'targetRows', 'autoSlice', 'countCheck', 'auditTag',
-      'allFields', 'format', 'order', 'maxBytes', 'maxRows', 'pageSize', 'pageParallel', 'fieldList', 'gzip', 'hash', 'dropInternal', 'timeFormat', 'bom'];
+      'allFields', 'format', 'order', 'maxBytes', 'maxRows', 'pageSize', 'pageParallel', 'fieldList', 'gzip', 'hash', 'dropInternal', 'timeFormat', 'bom', 'maxRequestsPerSec'];
 
     function setField(name, value) {
       var el = field(name);
@@ -2961,25 +3356,33 @@
     var LAST_KEY = 'large_export:last:v1';
     function loadLast() { try { return JSON.parse(win.localStorage.getItem(LAST_KEY) || '{}') || {}; } catch (e) { return {}; } }
     function searchKey(spl) { return String(spl || '').replace(/\s+/g, ' ').trim(); }
-    function rememberLast(cfg, manifest) {
+    function rememberLast(cfg, manifest, profile) {
       try {
         if (!cfg || !cfg.search || !manifest.range) return;
         var all = loadLast();
-        all[searchKey(cfg.search)] = { latest: manifest.range.latest, finishedAt: manifest.finishedAt, prefix: cfg.prefix || '' };
+        var rec = { latest: manifest.range.latest, finishedAt: manifest.finishedAt, prefix: cfg.prefix || '' };
+        all[searchKey(cfg.search)] = rec;
+        // Saved settings keep their own record, so editing the search text does not lose it.
+        if (profile) all['profile:' + profile] = rec;
         var keys = Object.keys(all);
         // Keep the 50 most recent searches.
         keys.sort(function (a, b) { return all[a].finishedAt < all[b].finishedAt ? -1 : 1; }).slice(0, Math.max(0, keys.length - 50)).forEach(function (k) { delete all[k]; });
         win.localStorage.setItem(LAST_KEY, JSON.stringify(all));
       } catch (ignore) { /* optional */ }
     }
+    function lastRecord() {
+      var all = loadLast();
+      var sel = rootEl.querySelector('.lx-profile');
+      return (sel && sel.value && all['profile:' + sel.value]) || all[searchKey(field('search').value)];
+    }
     function showSinceLast() {
       var btn = $('.lx-since-last');
-      var rec = loadLast()[searchKey(field('search').value)];
+      var rec = lastRecord();
       btn.hidden = !rec;
       if (rec) btn.textContent = 'Since the last export (' + utcText(new Date(rec.latest * 1000)) + ')';
     }
     $('.lx-since-last').addEventListener('click', function () {
-      var rec = loadLast()[searchKey(field('search').value)];
+      var rec = lastRecord();
       if (!rec) return;
       // The exact end of the last export, as epoch seconds: no gap and no overlap.
       setRange(String(rec.latest), 'now');
@@ -3025,6 +3428,7 @@
     profileSel.addEventListener('change', function () {
       var snap = loadProfiles()[profileSel.value];
       if (snap) { applySnapshot(snap); log('info', 'Loaded the saved settings "' + profileSel.value + '".'); }
+      showSinceLast();
     });
     $('.lx-profile-save').addEventListener('click', function () {
       var name = win.prompt('Name for these settings:', profileSel.value || '');
@@ -3045,6 +3449,40 @@
       delete all[name];
       win.localStorage.setItem(PROFILES_KEY, JSON.stringify(all));
       showProfiles('');
+    });
+
+    // ---- settings to and from a file (another browser or computer) ----
+    $('.lx-settings-export').addEventListener('click', function () {
+      var data = { tool: 'large_export', kind: 'settings', version: 1, savedAt: new Date().toISOString(),
+        profiles: loadProfiles(), queue: loadQueue(), last: loadLast() };
+      try { data.form = JSON.parse(win.localStorage.getItem(SETTINGS_KEY) || 'null'); } catch (ignore) { /* optional */ }
+      saveBlob(doc, 'large_export_settings.json', new Blob([JSON.stringify(data, null, 2) + '\n'], { type: 'application/json' }));
+      log('info', 'Saved large_export_settings.json: ' + Object.keys(data.profiles).length + ' saved setting(s), ' + data.queue.length + ' queued export(s), ' + Object.keys(data.last).length + ' export history entr(ies). Import it in the other browser with "Import settings".');
+    });
+    $('.lx-settings-import').addEventListener('click', function () { $('.lx-settings-file').value = ''; $('.lx-settings-file').click(); });
+    $('.lx-settings-file').addEventListener('change', async function () {
+      var file = this.files && this.files[0];
+      if (!file) return;
+      try {
+        var data = JSON.parse(await file.text());
+        if (!data || data.tool !== 'large_export' || data.kind !== 'settings') throw new Error('This is not a settings file from Large Export.');
+        var profiles = loadProfiles(), np = 0;
+        Object.keys(data.profiles || {}).forEach(function (k) { if (!profiles[k]) np++; profiles[k] = data.profiles[k]; });
+        win.localStorage.setItem(PROFILES_KEY, JSON.stringify(profiles));
+        var q = loadQueue(), have = {}, nq = 0;
+        q.forEach(function (it) { have[it.prefix] = true; });
+        (data.queue || []).forEach(function (it) { if (it && it.prefix && !have[it.prefix]) { q.push(it); have[it.prefix] = true; nq++; } });
+        saveQueue(q);
+        var last = loadLast(), nl = 0;
+        Object.keys(data.last || {}).forEach(function (k) {
+          var r = data.last[k];
+          if (r && (!last[k] || last[k].finishedAt < r.finishedAt)) { last[k] = r; nl++; }
+        });
+        win.localStorage.setItem(LAST_KEY, JSON.stringify(last));
+        showProfiles(profileSel.value);
+        showSinceLast();
+        log('info', 'Imported ' + Object.keys(data.profiles || {}).length + ' saved setting(s) (' + np + ' new), ' + nq + ' queued export(s) and ' + nl + ' export history entr(ies).');
+      } catch (e) { log('error', 'Could not import the settings: ' + e.message); }
     });
 
     // ---- queue: several exports, one after another, into one folder ----
@@ -3095,19 +3533,26 @@
       queueRunning = true;
       var done = 0, total = loadQueue().length;
       var summary = [];
+      var tried = {};
+      var goOn = $('.lx-queue-continue').checked;
       try {
         for (;;) {
           var q = loadQueue();
-          if (!q.length) break;
-          applySnapshot(q[0]);
-          var name = q[0].prefix;
-          var ok = await start('folder', null, { dir: dir });
-          if (!ok) { summary.push('"' + name + '" did not finish; the queue stopped. ' + (total - done) + ' export(s) are still in the queue.'); break; }
+          var item = q.filter(function (it) { return !tried[it.prefix]; })[0];
+          if (!item) break;
+          tried[item.prefix] = true;
+          applySnapshot(item);
+          var name = item.prefix;
+          // A failed export before this one has left its checkpoint behind; it is replaced without asking.
+          var ok = await start('folder', null, { dir: dir, noConfirm: goOn });
+          if (!ok) {
+            if (!goOn) { summary.push('"' + name + '" did not finish; the queue stopped. ' + (total - done) + ' export(s) are still in the queue.'); break; }
+            summary.push('"' + name + '" did not finish; it stays in the queue, and "Resume from a folder" can continue it from ' + name + '_resume.json. Going on with the next export.');
+            continue;
+          }
           done++;
           summary.push('"' + name + '" finished.');
-          var rest = loadQueue();
-          rest.shift();
-          saveQueue(rest);
+          saveQueue(loadQueue().filter(function (it) { return it.prefix !== name; }));
         }
       } finally {
         queueRunning = false;
@@ -3119,8 +3564,25 @@
     });
 
     // ---- resume from the resume file in a folder ----
+    async function resumeFromState(st, name, how) {
+      if (st.complete) throw new Error('That export is already finished.');
+      if (st.version !== CHECKPOINT_VERSION || !st.config) throw new Error(name + ' was written by an incompatible version of the app.');
+      var mine = checkpoints.load();
+      if (mine && mine.exportId !== st.exportId && !win.confirm('This browser has another unfinished export ("' + mine.config.prefix + '"). Resuming this one discards it. Continue?')) return;
+      await how(st);
+    }
+    $('.lx-resume-file').addEventListener('change', async function () {
+      var file = this.files && this.files[0];
+      if (!file) return;
+      try {
+        var st = JSON.parse(await file.text());
+        // The parts were downloaded: carry on downloading the rest.
+        await resumeFromState(st, file.name, function (x) { return start('download', x); });
+      } catch (e) { if (!isAbort(e)) log('error', e.message || String(e)); }
+    });
     $('.lx-resume-folder').addEventListener('click', async function () {
       if (controller) return;
+      if (!hasFolderApi) { $('.lx-resume-file').value = ''; $('.lx-resume-file').click(); return; }
       try {
         var dir = await chooseFolder(win);
         var names = [];
@@ -3128,11 +3590,7 @@
         if (!names.length) throw new Error('This folder has no resume file (*_resume.json). A finished export has none; an unfinished one written in "download parts" mode has none either.');
         if (names.length > 1) throw new Error('This folder has ' + names.length + ' unfinished exports (' + names.sort().join(', ') + '). Move the files of the one you want to continue into a folder of their own.');
         var st = JSON.parse(await (await (await dir.getFileHandle(names[0])).getFile()).text());
-        if (st.complete) throw new Error('That export is already finished.');
-        if (st.version !== CHECKPOINT_VERSION || !st.config) throw new Error(names[0] + ' was written by an incompatible version of the app.');
-        var mine = checkpoints.load();
-        if (mine && mine.exportId !== st.exportId && !win.confirm('This browser has another unfinished export ("' + mine.config.prefix + '"). Resuming from the folder discards it. Continue?')) return;
-        await start('folder', st, { dir: dir });
+        await resumeFromState(st, names[0], function (x) { return start('folder', x, { dir: dir }); });
       } catch (e) {
         if (!isAbort(e)) log('error', e.message || String(e));
       }
@@ -3144,20 +3602,32 @@
     $('.lx-saved-load').addEventListener('click', async function () {
       try {
         savedList = await makeApi(field('app').value.trim() || 'search').savedSearches();
-        savedSel.innerHTML = '';
-        var first = doc.createElement('option');
-        first.value = '';
-        first.textContent = savedList.length ? 'Choose one of ' + savedList.length + ' saved searches...' : 'No saved searches found';
-        savedSel.appendChild(first);
-        savedList.forEach(function (sv, i) {
-          var op = doc.createElement('option');
-          op.value = String(i);
-          op.textContent = sv.name;
-          savedSel.appendChild(op);
-        });
+        savedFilter.value = '';
+        showSaved();
         savedSel.hidden = false;
+        savedFilter.hidden = !savedList.length;
       } catch (e) { log('error', 'Could not list the saved searches: ' + e.message); }
     });
+    var savedFilter = $('.lx-saved-filter');
+    function showSaved() {
+      var words = savedFilter.value.toLowerCase().split(/\s+/).filter(Boolean);
+      savedSel.innerHTML = '';
+      var first = doc.createElement('option');
+      first.value = '';
+      savedSel.appendChild(first);
+      var shown = 0;
+      savedList.forEach(function (sv, i) {
+        var hay = (sv.name + ' ' + sv.search).toLowerCase();
+        if (!words.every(function (w) { return hay.indexOf(w) >= 0; })) return;
+        var op = doc.createElement('option');
+        op.value = String(i);
+        op.textContent = sv.name;
+        savedSel.appendChild(op);
+        shown++;
+      });
+      first.textContent = !savedList.length ? 'No saved searches found' : shown === savedList.length ? 'Choose one of ' + savedList.length + ' saved searches...' : shown + ' of ' + savedList.length + ' saved searches match...';
+    }
+    savedFilter.addEventListener('input', showSaved);
     savedSel.addEventListener('change', function () {
       var sv = savedList[parseInt(savedSel.value, 10)];
       if (!sv) return;
@@ -3178,7 +3648,7 @@
         if (cfg.sid) throw new Error('Picking fields needs a search, not an existing job.');
         controller = ctl;
         setRunning(true);
-        log('info', 'Sampling 1,000 results to list their fields...');
+        log('info', 'Sampling 1,000 results, spread over the time range, to list their fields...');
         var found = await sampleFields(makeApi(cfg.app), cfg, { signal: ctl.signal, rOpts: { signal: ctl.signal, log: log } });
         if (!found.length) { log('warn', 'The sample returned no results in this time range.'); return; }
         var chosen = chosenFields();
@@ -3238,6 +3708,8 @@
     btnVerify.addEventListener('click', verify);
     btnFolder.addEventListener('click', function () { start('folder'); });
     btnDl.addEventListener('click', function () { start('download'); });
+    $('.lx-start-azure').addEventListener('click', function () { start('azure'); });
+    if (!hasFolderApi) $('.lx-resume-folder').textContent = 'Resume from a file';
     btnStop.addEventListener('click', function () { if (controller) controller.abort(); });
     showResume();
     return { start: start };
@@ -3267,7 +3739,8 @@
     localIso: localIso,
     parseAbsoluteTime: parseAbsoluteTime,
     toSplunkTime: toSplunkTime,
-    buildVerifyScript: buildVerifyScript,
+    buildVerifyScript: buildVerifyScript, buildVerifyShScript: buildVerifyShScript, buildSummary: buildSummary,
+    azureSinkFactory: azureSinkFactory, parseBlobUrl: parseBlobUrl,
     preflight: preflight, normalizeConfig: normalizeConfig,
     sampleFields: sampleFields,
     tsvCell: tsvCell,

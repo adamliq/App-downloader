@@ -48,6 +48,13 @@ picking fields from a sample, saved settings, and a queue of exports that run
 one after another into one folder. Before an export starts the app reads your
 role's search limits and lowers "Parallel jobs" if needed.
 
+New in 1.10.0: upload to Azure Blob storage with a container SAS URL (the
+storage account needs a CORS rule for the Splunk site); start at a set time;
+a cap on requests per second; <prefix>_verify.sh (Linux, macOS, Git Bash) and
+<prefix>_summary.txt; re-export of slices that had warnings; a queue that goes
+on after a failure; settings export and import; "Resume from a file" in
+browsers without folder access.
+
 Admins: restrict who can export with the app's or view's read permission.
 The "Large Export audit" dashboard (admins only) lists exports found in the
 audit log; the app tags its searches with a ```large_export:<id>``` comment.

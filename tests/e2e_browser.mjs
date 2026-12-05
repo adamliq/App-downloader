@@ -57,7 +57,7 @@ try {
   assert.ok(logFile, 'log file saved next to the export');
   assert.match(folder[logFile], /INFO Done: 1,440 rows/);
   const names = Object.keys(folder).filter((n) => n !== logFile).sort();
-  assert.deepEqual(names, ['web_manifest.json', 'web_part00001.csv.gz', 'web_part00002.csv.gz', 'web_part00003.csv.gz', 'web_part00004.csv.gz', 'web_sha256.txt', 'web_verify.ps1']);
+  assert.deepEqual(names, ['web_manifest.json', 'web_part00001.csv.gz', 'web_part00002.csv.gz', 'web_part00003.csv.gz', 'web_part00004.csv.gz', 'web_sha256.txt', 'web_summary.txt', 'web_verify.ps1', 'web_verify.sh']);
   assert.match(await page.textContent('.lx-log'), /Signed in as tester\. Your role allows 10 concurrent search\(es\) and 500 MB/);
   assert.equal(folder['web_sha256.txt'].trim().split('\n').length, 4);
   // The PowerShell verify script lists every data file with the size and SHA-256 the file really has on disk.
@@ -172,7 +172,7 @@ try {
   await page.fill('input[name=slice]', '1h');
   await page.click('.lx-start-folder');
   await page.waitForFunction(() => /slice 2 /.test(document.querySelector('.lx-log').textContent), null, { timeout: 60000 });
-  assert.match(await page.title(), /^\d+% - /);
+  assert.match(await page.title(), /^(\d+%|Done) - /);   // the export may already be done
   await ctx.setOffline(true);
   await page.waitForTimeout(6000);
   await ctx.setOffline(false);
@@ -479,6 +479,225 @@ try {
   await ctx4.close();
   await fetch(origin + '/_mock?' + new URLSearchParams({ reset: 1 }));
   console.log('1.9.0 form features OK');
+
+  // ---- 12. Features of 1.10.0 ----
+  await fetch(origin + '/_mock?' + new URLSearchParams({ reset: 1 }));
+  const qsite = origin.replace('127.0.0.1', 'localhost');
+  const qctx = await browser.newContext({ timezoneId: 'Australia/Sydney', locale: 'en-AU', acceptDownloads: true });
+  const q5 = await qctx.newPage();
+  q5.on('pageerror', (e) => { throw e; });
+  q5.on('dialog', (d) => (d.type() === 'prompt' ? d.accept('Web daily') : d.accept()));
+  await q5.addInitScript(() => {
+    window.showDirectoryPicker = async () => (await navigator.storage.getDirectory()).getDirectoryHandle('features-110', { create: true });
+  });
+  await q5.goto(page_url);
+  const qlog = () => q5.textContent('.lx-log');
+  const qwait = (re, timeout) => q5.waitForFunction((src) => new RegExp(src).test(document.querySelector('.lx-log').textContent), re.source, { timeout: timeout || 60000 });
+  const qblobs = async () => (await (await fetch(origin + '/_mock?blobs=1')).json()).blobs;
+  const qform = async (o) => {
+    await q5.check('input[name="lx-mode"][value="search"]');
+    await q5.fill('textarea[name=search]', o.search || 'index=main');
+    await q5.fill('input[name=earliest]', String(o.earliest));
+    await q5.fill('input[name=latest]', String(o.latest || 1700000000));
+    await q5.fill('input[name=slice]', o.slice || '1h');
+    await q5.fill('input[name=prefix]', o.prefix);
+  };
+
+  // Azure upload: a missing CORS rule (another origin) and a wrong signature fail at once, with a reason.
+  await qform({ earliest: 1700000000 - 7200, prefix: 'az' });
+  await q5.fill('input[name=maxRequestsPerSec]', '25');
+  await q5.fill('.lx-azure-url', origin + '/_blob/exports?sv=2022-11-02&sp=cw&sig=testsig');
+  await q5.click('.lx-start-azure');
+  await qwait(/Cannot reach the storage account .*CORS rule/);
+  await q5.fill('.lx-azure-url', qsite + '/_blob/exports?sv=2022-11-02&sp=cw&sig=wrong');
+  await q5.click('.lx-start-azure');
+  await qwait(/HTTP 403 AuthenticationFailed/);
+  // The real thing, with the request cap on, and saved settings selected.
+  await q5.fill('.lx-azure-url', qsite + '/_blob/exports/daily?sv=2022-11-02&sp=cw&sig=testsig');
+  await q5.click('.lx-profile-save');
+  await q5.click('.lx-start-azure');
+  await qwait(/Done: 720 rows/);
+  assert.match(await qlog(), /At most 25 request\(s\) per second/);
+  assert.match(await qlog(), /Uploading to localhost:\d+\/_blob\/exports\/daily/);
+  let b = await qblobs();
+  const azMan = JSON.parse(await (await fetch(qsite + '/_blob/exports/daily/az_manifest.json?sig=testsig')).text());
+  assert.equal(azMan.rows, 720);
+  assert.equal(azMan.exportedBy, 'tester');
+  for (const prt of azMan.parts) assert.equal(b['exports/daily/' + prt.file].sha256, prt.sha256);
+  for (const f of ['az_verify.ps1', 'az_verify.sh', 'az_sha256.txt', 'az_summary.txt']) assert.ok(b['exports/daily/' + f], f);
+  assert.ok(!Object.keys(b).some((n) => /resume\.json|write-test/.test(n)), Object.keys(b).join());
+  assert.match(await (await fetch(qsite + '/_blob/exports/daily/az_summary.txt?sig=testsig')).text(), /Uploaded to:   localhost:\d+\/_blob\/exports\/daily/);
+  // "Since the last export" follows the saved settings even after the search text changes.
+  await q5.fill('textarea[name=search]', 'index=main | where 1=1');
+  await q5.waitForFunction(() => !document.querySelector('.lx-since-last').hidden);
+  console.log('upload to Azure + request cap + since-last by saved settings OK');
+
+  // Pause an upload, reload (the SAS URL is not kept), resume it.
+  await fetch(origin + '/_mock?' + new URLSearchParams({ opts: JSON.stringify({ slow_polls: 2 }) }));
+  await q5.selectOption('.lx-profile', '');
+  await qform({ earliest: 1700000000 - 6 * 3600, slice: '15m', prefix: 'azp' });
+  await q5.fill('input[name=maxRows]', '300');
+  await q5.fill('input[name=pageSize]', '100');
+  await q5.fill('input[name=maxRequestsPerSec]', '0');
+  await q5.click('.lx-start-azure');
+  await q5.waitForFunction(() => /\b[3-9] file\(s\)/.test(document.querySelector('.lx-stats').textContent), null, { timeout: 60000 });
+  await q5.click('.lx-stop');
+  await qwait(/Paused\./);
+  await q5.reload();
+  assert.equal(await q5.inputValue('.lx-azure-url'), '');
+  await q5.click('.lx-resume button:has-text("Resume upload to Azure")');
+  await qwait(/Paste the container SAS URL .* to resume the upload/);
+  await q5.fill('.lx-azure-url', qsite + '/_blob/exports/daily?sv=2022-11-02&sp=cw&sig=testsig');
+  await q5.click('.lx-resume button:has-text("Resume upload to Azure")');
+  await qwait(/Done: 2,160 rows/, 120000);
+  b = await qblobs();
+  const azpMan = JSON.parse(await (await fetch(qsite + '/_blob/exports/daily/azp_manifest.json?sig=testsig')).text());
+  let azpRows = 0;
+  for (const prt of azpMan.parts) {
+    assert.equal(b['exports/daily/' + prt.file].sha256, prt.sha256);
+    const body = Buffer.from(await (await fetch(qsite + '/_blob/exports/daily/' + prt.file + '?sig=testsig')).arrayBuffer());
+    azpRows += gunzipSync(body).toString().split('\n').filter((l) => /^2023-/.test(l)).length;   // rows start with _time; multivalue cells span lines
+  }
+  assert.equal(azpRows, 2160);
+  assert.ok(!Object.keys(b).some((n) => /azp_resume\.json/.test(n)));
+  await fetch(origin + '/_mock?' + new URLSearchParams({ opts: JSON.stringify({ slow_polls: 0 }) }));
+  await q5.fill('input[name=maxRows]', '0');
+  await q5.fill('input[name=pageSize]', '50000');
+  console.log('upload paused, page reloaded, upload resumed OK');
+
+  // Start at a set time; Pause while waiting cancels.
+  await qform({ earliest: 1700000000 - 3600, prefix: 'later' });
+  const inSecs = (n) => q5.evaluate((sec) => {
+    const d = new Date(Date.now() + sec * 1000);
+    const z = (x) => String(x).padStart(2, '0');
+    return d.getFullYear() + '-' + z(d.getMonth() + 1) + '-' + z(d.getDate()) + 'T' + z(d.getHours()) + ':' + z(d.getMinutes()) + ':' + z(d.getSeconds());
+  }, n);
+  await q5.fill('.lx-start-at', await inSecs(600));
+  await q5.click('.lx-start-folder');
+  await qwait(/Waiting until .* to start/);
+  await q5.waitForFunction(() => /Starts in (9|10) min/.test(document.querySelector('.lx-stats').textContent), null, { timeout: 10000 }).catch(async (e) => { console.log('STATS:', await q5.textContent('.lx-stats'), 'STATUS hidden:', await q5.isHidden('.lx-status')); throw e; });
+  await q5.click('.lx-stop');
+  await qwait(/Cancelled before the start time\./);
+  assert.ok(await q5.isHidden('.lx-resume'));
+  const t0 = Date.now();
+  await q5.fill('.lx-start-at', await inSecs(4));
+  await q5.click('.lx-start-folder');
+  await qwait(/Done: 360 rows/);
+  assert.ok(Date.now() - t0 >= 2500, 'waited for the start time');
+  assert.match(await qlog(), /Starting now\./);
+  await q5.fill('.lx-start-at', '');
+  console.log('start at a set time OK');
+
+  // Slices with warnings can be queued again on their own.
+  // One event a second and a cap of 30 results per job: even the smallest slices (75 s) are truncated.
+  await fetch(origin + '/_mock?' + new URLSearchParams({ job_cap: 30, opts: JSON.stringify({ step: 1 }) }));
+  await qform({ earliest: 1700000000 - 600, slice: '10m', prefix: 'capped' });
+  await q5.evaluate(() => { document.querySelector('.lx-log').textContent = ''; });
+  await q5.click('.lx-start-folder');
+  await qwait(/Done: [\d,]+ rows in \d+ file/);
+  await fetch(origin + '/_mock?' + new URLSearchParams({ job_cap: 0 }));
+  await q5.waitForSelector('.lx-redo:not([hidden])', { timeout: 10000 });
+  const nRedo = await q5.locator('.lx-redo-item').count();
+  assert.ok(nRedo >= 2, 'slices with warnings listed: ' + nRedo);
+  await q5.click('.lx-redo-all');
+  assert.equal(await q5.locator('.lx-queue-item').count(), nRedo);
+  assert.match(await q5.textContent('.lx-queue'), /1\. capped_redo1: index=main  \[1699999925 to 1700000000\]/);
+  console.log('re-export of slices with warnings OK:', nRedo);
+
+  // Queue that goes on after a failure: a missing job first, then the slices.
+  await q5.check('input[name="lx-mode"][value="sid"]');
+  await q5.fill('input[name=sid]', 'no-such-job');
+  await q5.fill('input[name=prefix]', 'bad');
+  await q5.click('.lx-queue-add');
+  await q5.evaluate(() => {   // put it first
+    const q = JSON.parse(localStorage.getItem('large_export:queue:v1'));
+    q.unshift(q.pop());
+    localStorage.setItem('large_export:queue:v1', JSON.stringify(q));
+  });
+  await q5.reload();
+  await q5.check('.lx-queue-continue');
+  await q5.click('.lx-queue-run');
+  await qwait(/Queue: "capped_redo\d+" finished\.[^]*$/, 180000);
+  await q5.waitForFunction(() => !document.querySelector('.lx-queue-run').disabled || /did not finish/.test(document.querySelector('.lx-log').textContent), null, { timeout: 180000 });
+  await q5.waitForFunction(() => document.querySelectorAll('.lx-queue-item').length === 1, null, { timeout: 180000 });
+  assert.match(await qlog(), /Queue: "bad" did not finish; it stays in the queue.*Going on with the next export\./);
+  assert.match(await q5.textContent('.lx-queue'), /bad: job no-such-job/);
+  const qdir = await q5.evaluate(async () => {
+    const dir = await (await navigator.storage.getDirectory()).getDirectoryHandle('features-110');
+    const out = [];
+    for await (const [name] of dir.entries()) out.push(name);
+    return out;
+  });
+  for (let i = 1; i <= nRedo; i++) assert.ok(qdir.includes('capped_redo' + i + '_manifest.json'), 'redo ' + i);
+  await q5.evaluate(() => localStorage.removeItem('large_export:queue:v1'));
+  await fetch(origin + '/_mock?' + new URLSearchParams({ opts: JSON.stringify({ step: 10 }) }));
+  console.log('queue goes on after a failure OK');
+
+  // Settings to a file and back.
+  const [dlSettings] = await Promise.all([q5.waitForEvent('download'), q5.click('.lx-settings-export')]);
+  assert.equal(dlSettings.suggestedFilename(), 'large_export_settings.json');
+  const settingsFile = await dlSettings.path();
+  const settingsData = JSON.parse(fs.readFileSync(settingsFile, 'utf8'));
+  assert.ok(settingsData.profiles['Web daily'] && settingsData.last['profile:Web daily']);
+  await q5.evaluate(() => { localStorage.removeItem('large_export:profiles:v1'); localStorage.removeItem('large_export:last:v1'); });
+  await q5.reload();
+  assert.equal(await q5.locator('.lx-profile option').count(), 1);
+  await q5.setInputFiles('.lx-settings-file', settingsFile);
+  await qwait(/Imported 1 saved setting\(s\) \(1 new\)/);
+  assert.ok((await q5.locator('.lx-profile option').allTextContents()).includes('Web daily'));
+  // Saved-search filter.
+  await q5.click('.lx-saved-load');
+  await q5.waitForSelector('.lx-saved-filter:not([hidden])');
+  await q5.fill('.lx-saved-filter', 'web');
+  assert.deepEqual(await q5.locator('.lx-saved option').allTextContents(), ['1 of 3 saved searches match...', 'All web traffic']);
+  await q5.fill('.lx-saved-filter', 'status=500');
+  assert.deepEqual((await q5.locator('.lx-saved option').allTextContents()).slice(1), ['Errors last week']);
+  await qctx.close();
+  console.log('settings export/import + saved-search filter OK');
+
+  // A browser without folder access: the resume file is downloaded on Pause, and "Resume from a file" continues.
+  await fetch(origin + '/_mock?' + new URLSearchParams({ reset: 1 }));
+  await fetch(origin + '/_mock?' + new URLSearchParams({ opts: JSON.stringify({ slow_polls: 2 }) }));
+  const qctx6 = await browser.newContext({ acceptDownloads: true });
+  const q6 = await qctx6.newPage();
+  q6.on('pageerror', (e) => { throw e; });
+  q6.on('dialog', (d) => d.accept());
+  await q6.addInitScript(() => { delete window.showDirectoryPicker; });
+  const dls = [];
+  q6.on('download', (d) => dls.push(d));
+  await q6.goto(page_url);
+  assert.equal(await q6.textContent('.lx-resume-folder'), 'Resume from a file');
+  await q6.fill('textarea[name=search]', 'index=main');
+  await q6.fill('input[name=earliest]', String(1700000000 - 6 * 3600));
+  await q6.fill('input[name=latest]', '1700000000');
+  await q6.fill('input[name=slice]', '15m');
+  await q6.fill('input[name=maxRows]', '300');
+  await q6.fill('input[name=pageSize]', '100');
+  await q6.fill('input[name=prefix]', 'nofs');
+  await q6.click('.lx-start-dl');
+  await q6.waitForFunction(() => /\b[3-9] file\(s\)/.test(document.querySelector('.lx-stats').textContent), null, { timeout: 60000 });
+  await q6.click('.lx-stop');
+  await q6.waitForFunction(() => /Downloaded nofs_resume\.json/.test(document.querySelector('.lx-log').textContent), null, { timeout: 30000 });
+  await q6.waitForFunction(() => true);
+  const resumeDl = await (async () => { for (let i = 0; i < 50; i++) { const d = dls.find((x) => x.suggestedFilename() === 'nofs_resume.json'); if (d) return d; await new Promise((r) => setTimeout(r, 100)); } })();
+  const resumePath = await resumeDl.path();
+  await q6.evaluate(() => { for (const k of Object.keys(localStorage)) if (k.startsWith('large_export:checkpoint')) localStorage.removeItem(k); });
+  await q6.reload();
+  assert.ok(await q6.isHidden('.lx-resume'));
+  await q6.setInputFiles('.lx-resume-file', resumePath);
+  await q6.waitForFunction(() => /Done: 2,160 rows/.test(document.querySelector('.lx-log').textContent), null, { timeout: 120000 });
+  let nofsRows = 0;
+  const seen = new Set();
+  for (const d of dls) {
+    const n = d.suggestedFilename();
+    if (!/^nofs_part\d+\.csv\.gz$/.test(n) || seen.has(n)) continue;
+    seen.add(n);
+    nofsRows += gunzipSync(fs.readFileSync(await d.path())).toString().split('\n').filter((l) => /^2023-/.test(l)).length;
+  }
+  assert.equal(nofsRows, 2160);
+  await qctx6.close();
+  await fetch(origin + '/_mock?' + new URLSearchParams({ reset: 1 }));
+  console.log('download mode: resume file downloaded, "Resume from a file" OK');
   console.log('E2E PASS');
 } finally {
   await browser.close();

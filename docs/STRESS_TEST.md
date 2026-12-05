@@ -257,3 +257,17 @@ of 575 s.
 - **Requesting CSV from Splunk and streaming it to disk.** Splitting files, dropping internal fields and keeping headers stable all depend on the exact CSV Splunk returns (multivalue columns, quoting), which the mock would only imitate. The browser is also not the limit in these tests. This needs a real stack first.
 - **Parallel slice downloads into per-slice files.** Jobs already run ahead in parallel and three result pages download at once, so the remaining gain is small and it would change the output layout.
 - **A custom capability.** A check made in the browser can be bypassed, so it would look like a control without being one. Use the view's read permission (see the README).
+
+## Upload to Azure Blob storage (app 1.10.0)
+
+`tests/stress/stress_azure.mjs` exports into the mock's blob store (Put Blob, Put Block, Put Block List,
+Delete Blob, with a container SAS check), pausing and resuming at random points, then downloads every part
+file and checks its SHA-256 against the manifest and every row for loss or duplication.
+
+| Scenario | Faults | Result (seeds 1–5) |
+|---|---|---|
+| `blob-faults` | 15% of storage requests answer 503 ServerBusy, 5% of Splunk requests fail, 4 pauses | 21,600 of 21,600 rows, no duplicates |
+| `big-files-in-blocks` | 20 MB files sent as 8 MB blocks, 10% storage faults, 3 pauses | 27,000 of 27,000 rows |
+| `resume-after-restart` | 5 pauses, the sink rebuilt from the SAS URL each time, 12% storage faults | 10,800 of 10,800 rows |
+
+In every run no resume file or write-test file was left in the container. Real Azure has not been used.

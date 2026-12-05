@@ -34,6 +34,12 @@ Not shown, because they need a real Splunk or a real desktop: the Splunk page fr
 |---|---|
 | Saved settings, a loaded saved search, quick ranges, the range summary, picked fields, TSV output and two queued exports. | [15_form_features.png](screenshots/15_form_features.png) |
 
+## Features added in 1.10.0
+
+| | Screenshot |
+|---|---|
+| Upload to Azure Blob storage, a start time, the request cap, and slices with warnings offered for re-export. | [16_upload_and_schedule.png](screenshots/16_upload_and_schedule.png) |
+
 ## Checking an export later, without the app
 
 Each export folder contains `<prefix>_verify.ps1`. In a PowerShell window in that folder:
@@ -43,3 +49,5 @@ powershell -ExecutionPolicy Bypass -File .\web_access_verify.ps1
 ```
 
 It reports every missing file, wrong size or wrong SHA-256 checksum, then `RESULT: OK` or `RESULT: FAILED`.
+
+On Linux, macOS or in Git Bash: `sh web_access_verify.sh` does the same check.

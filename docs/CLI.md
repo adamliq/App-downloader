@@ -97,6 +97,17 @@ Files are named per slice, because slices finish out of order when run in parall
 | `--sid <id>` | Export the results of an existing job instead. It waits if the job is still running. |
 | `--dry-run` | Print the slices and exit. |
 
+## Output options
+
+| Option | Effect |
+|---|---|
+| `--format csv\|tsv\|jsonl` | TSV writes tab, newline, carriage return and backslash inside values as `\t`, `\n`, `\r`, `\\`, like the Splunk app. |
+| `--time-format epoch` | `_time` as epoch seconds with milliseconds (`1700000000.000`) instead of Splunk's ISO text. |
+| `--bom` | CSV/TSV files start with a UTF-8 byte order mark, so Excel reads them as UTF-8. |
+
+A finished export also contains `verify.ps1` (Windows PowerShell), `verify.sh` (Linux, macOS, Git Bash), `sha256.txt`
+(for `sha256sum -c`) and `summary.txt` (who exported what and when). They are removed if the export finishes with failed slices.
+
 ## Behaviour under failure
 
 | Situation | What happens |

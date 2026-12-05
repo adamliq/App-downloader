@@ -147,6 +147,31 @@ try {
   await page.click('.lx-queue-add');
   await page.click('.lx-profile-save');
   await shot('form_features');
+
+  // Features added in 1.10.0: upload to Azure, a start time, the request cap, slices with warnings.
+  await page.evaluate(() => localStorage.removeItem('large_export:queue:v1'));
+  await page.reload();
+  await page.selectOption('.lx-profile', '');
+  await fetch(origin + '/_mock?' + new URLSearchParams({ job_cap: 30, opts: JSON.stringify({ step: 1 }) }));
+  await page.fill('textarea[name=search]', 'index=main');
+  await page.selectOption('select[name=timeZone]', 'UTC');
+  await page.fill('.lx-dt[data-for=earliest]', '2023-11-14T22:03');
+  await page.fill('.lx-dt[data-for=latest]', '2023-11-14T22:13');
+  await page.fill('input[name=slice]', '10m');
+  await page.fill('input[name=fieldList]', '');
+  await page.selectOption('select[name=format]', 'csv');
+  await page.selectOption('select[name=timeFormat]', 'iso');
+  await page.fill('input[name=maxRequestsPerSec]', '5');
+  await page.fill('input[name=prefix]', 'web_upload');
+  const site = origin.replace('127.0.0.1', 'localhost');
+  await page.fill('.lx-azure-url', site + '/_blob/exports?sv=2022-11-02&sp=cw&se=2026-12-31&sig=testsig');
+  await page.evaluate(() => { document.querySelector('.lx-azure-url').type = 'text'; });   // shown for the picture only
+  await page.click('.lx-start-azure');
+  await page.waitForFunction(() => /Done: [\d,]+ rows/.test(document.querySelector('.lx-log').textContent), null, { timeout: 120000 });
+  await page.waitForSelector('.lx-redo:not([hidden])');
+  await fetch(origin + '/_mock?' + new URLSearchParams({ job_cap: 0 }));
+  await page.fill('.lx-start-at', '2026-12-06T01:30');
+  await shot('upload_and_schedule');
 } finally {
   await browser.close();
   proc.kill();
