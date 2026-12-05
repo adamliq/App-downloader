@@ -220,6 +220,30 @@ both daylight-saving changes, Kolkata, Chatham) run under four process time zone
 switches zones, checks the UTC lines, exports a range picked in New York time from a Sydney-time browser
 and checks the manifest. Not tested on real Splunk or real Edge.
 
+## Limits (app 1.6.1)
+
+Each limit was pushed until something changed or broke. All against the mock server; browser runs in headless Chromium.
+
+| Limit | Tested up to | Result |
+|---|---|---|
+| Volume | 229,824,000 rows (10 days × 23M/day), 79.9 GB uncompressed, 80 files, with a pause and resume halfway | Exact: 0 missing, 0 duplicated; Verify passed. 37.1 min, 103,000 rows/s. Worker live heap 42 MB in the first quarter, 49 MB in the last. |
+| Files in one export | 80,000 | Works. With checksums the resume checkpoint outgrows the browser's localStorage at about 63,000 files (79 characters per file): the export warns, continues and finishes, but cannot be resumed after that point. Without checksums 80,000 files use 13% of the space. Saving the checkpoint also gets slow at this size (80,000 files: 575 s with checksums, 156 s without; 20,000 files: 38 s). Keep exports under about 50,000 files: use a larger split size. |
+| One event | 32 MB, 128 MB, 300 MB | Works. |
+| One event | 600 MB | Cannot work: a browser cannot hold a string over about 512 MB. Before 1.6.1 the export retried for 10 minutes and failed with a cryptic error. Now it stops in under a minute and says which row, and how to exclude the field. |
+| One page of results | over 512 MB (for example 50,000 rows averaging over 10 KB) | **Bug found and fixed.** Chromium returns an empty body with no error for a response this large. The app treated that as "no rows", warned, and skipped the rest of the slice. Now the page is requested again at half the size until it fits, the smaller size is kept for the rest of the run, and no rows are lost. |
+| Columns | 5,000 and 30,000 | Works (30,000 columns × 60 rows took 176 s). |
+| Changing field names | 20,000 different names over 21,600 rows | Works, exact (24 files). |
+| Parallelism | 32 jobs, 16 requests in flight | Works. |
+| One job, no slicing | 2,000,000 rows | Works, 16 s. |
+| Slices | 10,080 one-minute slices (7 days), nearly all empty | Works, 39 searches/s against the mock. On real Splunk each search costs far more: avoid slices much smaller than the data needs. 525,600 slices (1 year) is covered by the existing checkpoint test. |
+| Time zones | all 418 zones, 4.1 million conversions, 1,031 clock changes checked to the minute | 0 failures. A time typed inside a spring-forward gap is moved forward by the size of the gap; a time that occurs twice (clocks going back) resolves to one of the two, and the UTC line shows which. |
+| Dates | 1970, 2038, 9999, 29 February, UTC+14, UTC-12, 45- and 30-minute offsets, 21 kinds of non-date text | Correct; non-dates are passed to Splunk unchanged. |
+
+Also found: time-zone conversion rebuilt a formatter on every call, which made the all-zones test take more than 10 minutes. With one formatter kept per zone a conversion takes 0.007 ms and the test takes 48 s.
+
+Reproduce: `node tests/stress/limits_time.mjs`, `LIMITS=1 node tests/stress/stress_engine.mjs` (about 20 minutes), and
+`DENSITY=266 PAD=250 SLICE=15m JOB_CAP=300000 PAUSE_AT=0.5 SPLIT=1GB node tests/stress/volume_browser.mjs 229824000 csv 1`.
+
 ### Not implemented, on purpose
 
 - **Requesting CSV from Splunk and streaming it to disk.** Splitting files, dropping internal fields and keeping headers stable all depend on the exact CSV Splunk returns (multivalue columns, quoting), which the mock would only imitate. The browser is also not the limit in these tests. This needs a real stack first.

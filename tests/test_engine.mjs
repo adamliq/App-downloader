@@ -572,3 +572,35 @@ test('picked dates in a chosen time zone, and their UTC equivalents', () => {
   // A wall time just after the spring-forward gap resolves to the right instant.
   assert.equal(LX.toSplunkTime('2026-03-08T03:30', 'America/New_York'), (Date.UTC(2026, 2, 8, 7, 30) / 1000).toFixed(3));
 });
+
+test('a results page too large to read is fetched again in smaller pieces', async () => {
+  // Chromium returns an empty body (no error) above ~512 MB; here anything over 10 rows is "too large".
+  const asked = [];
+  const api = new LX.SplunkWebApi({
+    base: '', app: 'search', document: { cookie: '' },
+    fetch: async (url) => {
+      const q = new URL('http://x' + url).searchParams;
+      const offset = Number(q.get('offset')), count = Number(q.get('count'));
+      asked.push(count);
+      const body = count > 10 ? '' : JSON.stringify({ fields: ['n'], rows: Array.from({ length: count }, (_, i) => [String(offset + i)]) });
+      return { ok: true, status: 200, text: async () => body };
+    }
+  });
+  const page = await api.fetchPage('sid1', 0, 100, null);
+  assert.deepEqual(asked, [100, 50, 25, 12, 6]);
+  assert.equal(page.rows.length, 6);
+  assert.equal(api.maxPage, 6);
+  // Later requests start at the reduced size instead of failing again.
+  asked.length = 0;
+  assert.equal((await api.fetchPage('sid1', 6, 100, null)).rows[0][0], '6');
+  assert.deepEqual(asked, [6]);
+  // A body the runtime refuses to build as a string (Node, Firefox) is handled the same way.
+  const api2 = new LX.SplunkWebApi({
+    base: '', app: 'search', document: { cookie: '' },
+    fetch: async (url) => {
+      const count = Number(new URL('http://x' + url).searchParams.get('count'));
+      return { ok: true, status: 200, text: async () => { if (count > 1) throw new RangeError('Invalid string length'); throw new RangeError('Invalid string length'); } };
+    }
+  });
+  await assert.rejects(api2.fetchPage('sid2', 0, 8, null), (e) => /One event is too large/.test(e.message) && e.retryable === false);
+});

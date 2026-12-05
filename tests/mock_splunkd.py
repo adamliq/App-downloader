@@ -48,6 +48,8 @@ DEFAULT_OPTS = {
     'wide': 0,           # number of extra fields f0..fN on every event
     'drift': 0,          # each event gets one of N rotating field names (schema drift)
     'huge_every': 0,     # every Nth event carries a 1 MB field
+    'huge_bytes': 1048576,  # size of that field
+    'max_body': 0,       # responses larger than this arrive empty (what Chromium does above ~512 MB)
     'gap_hours': 0,      # no events in hours where hour % gap_hours == 0
     'burst': {},         # {"<epoch>": count}: many events with the same timestamp
     'error_rate': 0.0,   # chance of 503/429 on status/results/dispatch
@@ -124,7 +126,7 @@ def make_event(t, opts=None):
     if o['drift']:
         ev['drift_%d' % (n % o['drift'])] = str(n)
     if o['huge_every'] and n % o['huge_every'] == 0:
-        ev['huge'] = ('%d ' % n) * (1048576 // (len(str(n)) + 1))
+        ev['huge'] = ('%d ' % n) * (o['huge_bytes'] // (len(str(n)) + 1))
     return ev
 
 
@@ -195,6 +197,9 @@ class Handler(BaseHTTPRequestHandler):
     # -- helpers -------------------------------------------------------
     def _send(self, code, obj, ctype='application/json'):
         body = obj if isinstance(obj, bytes) else json.dumps(obj).encode()
+        # Chromium gives an empty body, with no error, for a response over ~512 MB.
+        if STATE.opts.get('max_body') and len(body) > STATE.opts['max_body'] and code == 200:
+            body = b''
         self.send_response(code)
         self.send_header('Content-Type', ctype)
         self.send_header('Content-Length', str(len(body)))

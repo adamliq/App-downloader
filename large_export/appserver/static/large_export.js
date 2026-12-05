@@ -34,7 +34,7 @@
 })(typeof self !== 'undefined' ? self : this, function () {
   'use strict';
 
-  var VERSION = '1.6.0';
+  var VERSION = '1.6.1';
   var CHECKPOINT_VERSION = 2;
   var CHECKPOINT_KEY = 'large_export:checkpoint:v2';
   var INTERNAL_KEEP = { _time: true, _raw: true };
@@ -96,12 +96,15 @@
       (off < 0 ? '-' : '+') + pad2(Math.floor(a / 60)) + ':' + pad2(a % 60);
   }
 
+  var zoneFormats = {};
+
   /** Wall-clock parts of a Date in an IANA time zone ('' = this computer's zone). */
   function zoneParts(d, tz) {
     if (!tz) return { y: d.getFullYear(), mo: d.getMonth() + 1, da: d.getDate(), h: d.getHours(), mi: d.getMinutes(), se: d.getSeconds() };
     var out = {};
-    new Intl.DateTimeFormat('en-US', { timeZone: tz, hourCycle: 'h23', year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric' })
-      .formatToParts(d).forEach(function (p) { out[p.type] = parseInt(p.value, 10); });
+    // Building a formatter is slow: keep one per zone.
+    var fmt = zoneFormats[tz] || (zoneFormats[tz] = new Intl.DateTimeFormat('en-US', { timeZone: tz, hourCycle: 'h23', year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric' }));
+    fmt.formatToParts(d).forEach(function (p) { out[p.type] = parseInt(p.value, 10); });
     return { y: out.year, mo: out.month, da: out.day, h: out.hour % 24, mi: out.minute, se: out.second };
   }
 
@@ -726,7 +729,28 @@
       ne.retryable = true;
       throw ne;
     }
-    var text = await resp.text();
+    var text;
+    try {
+      text = await resp.text();
+    } catch (e) {
+      if (isAbort(e)) throw e;
+      // A body too large for one string (about 512 MB) cannot be retried as it is.
+      if (e.name === 'RangeError' || /string longer|Invalid string length|out of memory|allocation/i.test(e.message)) {
+        var big = new Error('The response is too large to read (' + e.message + ')');
+        big.tooLarge = true;
+        big.retryable = false;
+        throw big;
+      }
+      throw e;
+    }
+    // Chromium returns an empty body, without an error, for a response over ~512 MB.
+    if (resp.ok && resp.status === 200 && text === '' && method === 'GET') {
+      var empty = new Error('Splunk returned an empty response');
+      empty.tooLarge = true;
+      empty.emptyBody = true;
+      empty.retryable = false;
+      throw empty;
+    }
     var data = null;
     try { data = text ? JSON.parse(text) : null; } catch (ignore) { /* non-JSON */ }
     if (!resp.ok) {
@@ -800,9 +824,29 @@
   };
 
   SplunkWebApi.prototype.fetchPage = async function (sid, offset, count, fieldList, signal) {
-    var q = new URLSearchParams({ output_mode: 'json_rows', offset: String(offset), count: String(count) });
-    if (fieldList && fieldList.length) fieldList.forEach(function (f) { q.append('f', f); });
-    var data = await this.request('GET', 'search/jobs/' + encodeURIComponent(sid) + '/results', q, null, signal);
+    // Rows per request drop for the rest of the run once a page proves too
+    // large for the browser to read (a response body over ~512 MB).
+    var n = this.maxPage ? Math.min(count, this.maxPage) : count;
+    var data;
+    for (;;) {
+      var q = new URLSearchParams({ output_mode: 'json_rows', offset: String(offset), count: String(n) });
+      if (fieldList && fieldList.length) fieldList.forEach(function (f) { q.append('f', f); });
+      try {
+        data = await this.request('GET', 'search/jobs/' + encodeURIComponent(sid) + '/results', q, null, signal);
+        break;
+      } catch (e) {
+        if (!e.tooLarge) throw e;
+        if (n <= 1) {
+          // A single row that cannot be read. An empty body is reported as "no rows", as before.
+          if (e.emptyBody) { data = null; break; }
+          var one = new Error('One event is too large for the browser to read (over about 500 MB), at row ' + offset + ' of job ' + sid + '. Exclude it from the search, or drop its large field with "| fields - <field>".');
+          one.retryable = false;
+          throw one;
+        }
+        n = Math.max(1, Math.floor(n / 2));
+        if (!this.maxPage || n < this.maxPage) { this.maxPage = n; this.maxPageChanged = true; }
+      }
+    }
     var fields = ((data && data.fields) || []).map(function (f) { return typeof f === 'string' ? f : f.name; });
     return { fields: fields, rows: (data && data.rows) || [] };
   };
@@ -1369,8 +1413,12 @@
             cursor = { offset: offset, sid: res.sid };
             continue;
           }
+          if (api.maxPageChanged) {
+            api.maxPageChanged = false;
+            log('warn', 'A page of results was too large for the browser to read (over about 500 MB), so rows per request are now ' + api.maxPage.toLocaleString() + '. Set a smaller "Rows per request" to avoid the wasted downloads.');
+          }
           if (!page.rows.length) {
-            warn(label + ': Splunk returned no rows at offset ' + offset + ' of ' + total + '; continuing with next slice');
+            warn(label + ': Splunk returned no rows at offset ' + offset + ' of ' + total + ' (an empty response; a single event over about 500 MB also causes this); continuing with next slice');
             complete = false;
             break;
           }

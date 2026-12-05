@@ -225,6 +225,68 @@ const SCENARIOS = {
     opts: { step: 3600 },
     config: { search: 'index=main', earliest: String(NOW - 365 * 86400), latest: String(NOW), sliceSec: 60, parallel: 2, maxRows: 1, format: 'csv', gzip: false },
     pauses: 3, pauseEvery: 3, stopAfterPauses: 3, partial: true
+  },
+
+  // ---- limits: run only when named, or with LIMITS=1 ----
+  'limit-files-20k': {
+    limit: true, desc: '20,000 part files in one folder (1 row each)',
+    opts: { step: 60 },
+    config: { search: 'index=main', earliest: String(NOW - 20000 * 60), latest: String(NOW), sliceSec: 86400, parallel: 2, maxRows: 1, format: 'csv', gzip: false }
+  },
+  'limit-files-80k': {
+    limit: true, allowWarnings: /Could not save the resume checkpoint/, desc: '80,000 part files with checksums: the checkpoint outgrows localStorage; the export must still finish',
+    opts: { step: 60 },
+    config: { search: 'index=main', earliest: String(NOW - 80000 * 60), latest: String(NOW), sliceSec: 86400, parallel: 2, maxRows: 1, format: 'csv', gzip: false }
+  },
+  'limit-files-80k-nohash': {
+    limit: true, desc: '80,000 part files without checksums',
+    opts: { step: 60 },
+    config: { search: 'index=main', earliest: String(NOW - 80000 * 60), latest: String(NOW), sliceSec: 86400, parallel: 2, maxRows: 1, format: 'csv', gzip: false, hash: false }
+  },
+  'limit-row-32mb': {
+    limit: true, desc: 'events with a 32 MB field', opts: { step: 60, huge_every: 20, huge_bytes: 32 << 20 },
+    config: { search: 'index=main', earliest: String(NOW - 3600), latest: String(NOW), sliceSec: 900, parallel: 2, format: 'csv', gzip: true }
+  },
+  'limit-row-128mb': {
+    limit: true, desc: 'events with a 128 MB field', opts: { step: 60, huge_every: 20, huge_bytes: 128 << 20 },
+    config: { search: 'index=main', earliest: String(NOW - 3600), latest: String(NOW), sliceSec: 900, parallel: 2, format: 'jsonl', gzip: true }
+  },
+  'limit-row-300mb': {
+    limit: true, desc: 'events with a 300 MB field', opts: { step: 60, huge_every: 30, huge_bytes: 300 << 20 },
+    config: { search: 'index=main', earliest: String(NOW - 3600), latest: String(NOW), sliceSec: 900, parallel: 1, pageParallel: 1, format: 'jsonl', gzip: true }
+  },
+  'limit-row-600mb': {
+    limit: true, expectFatal: /One event is too large for the browser/, desc: 'an event with a 600 MB field (larger than a JavaScript string can be): must stop quickly with a clear message', opts: { step: 60, huge_every: 60, huge_bytes: 600 << 20 },
+    config: { search: 'index=main', earliest: String(NOW - 3600), latest: String(NOW), sliceSec: 900, parallel: 1, pageParallel: 1, format: 'jsonl', gzip: true }
+  },
+  'limit-page-too-big': {
+    limit: true, desc: 'result pages larger than the browser can read arrive empty: rows per request must shrink, no rows lost',
+    opts: { step: 10, huge_every: 7, max_body: 6 << 20 }, allowWarnings: /^$/, expectPageShrink: true,
+    config: { search: 'index=main', earliest: String(NOW - 7200), latest: String(NOW), sliceSec: 1800, parallel: 2, pageSize: 500, format: 'jsonl', gzip: true }
+  },
+  'limit-wide-5k': {
+    limit: true, desc: '5,000 columns', opts: { step: 10, wide: 5000 },
+    config: { search: 'index=main', earliest: String(NOW - 3600), latest: String(NOW), sliceSec: 900, parallel: 2, format: 'csv', gzip: true }
+  },
+  'limit-wide-30k': {
+    limit: true, desc: '30,000 columns', opts: { step: 60, wide: 30000 },
+    config: { search: 'index=main', earliest: String(NOW - 3600), latest: String(NOW), sliceSec: 900, parallel: 2, format: 'csv', gzip: true }
+  },
+  'limit-drift-20k': {
+    limit: true, desc: '20,000 different field names appearing over time (CSV header keeps growing)', opts: { step: 1, drift: 20000 },
+    config: { search: 'index=main', earliest: String(NOW - 6 * 3600), latest: String(NOW), sliceSec: 900, parallel: 2, format: 'csv', gzip: true }
+  },
+  'limit-parallel-32': {
+    limit: true, desc: '32 parallel jobs and 16 requests in flight', opts: { step: 1 },
+    config: { search: 'index=main', earliest: String(NOW - 2 * 86400), latest: String(NOW), sliceSec: 900, parallel: 32, pageParallel: 16, pageSize: 500, format: 'csv', gzip: true }
+  },
+  'limit-one-job-2m': {
+    limit: true, desc: '2,000,000 rows from a single job with no slicing', opts: { step: 1, density: 10 },
+    config: { search: 'index=main', earliest: String(NOW - 200000), latest: String(NOW), sliceSec: 0, parallel: 1, format: 'csv', gzip: true, maxCount: 5000000 }, maxresultrows: 50000
+  },
+  'limit-slices-10k': {
+    limit: true, desc: '7 days in 1-minute slices, nearly all empty (10,080 searches)', opts: { step: 3600 },
+    config: { search: 'index=main', earliest: String(NOW - 7 * 86400), latest: String(NOW), sliceSec: 60, parallel: 4, format: 'csv', gzip: false }
   }
 };
 
@@ -234,7 +296,7 @@ const only = process.argv.slice(2);
 const results = [];
 try {
   for (const [name, sc] of Object.entries(SCENARIOS)) {
-    if (only.length && !only.includes(name)) continue;
+    if (only.length ? !only.includes(name) : !!sc.limit !== !!process.env.LIMITS) continue;
     await mock({ reset: 1, opts: JSON.stringify({ ...(sc.opts || {}), seed: ((sc.opts || {}).seed || 1) * 1000 + SEED }), job_cap: sc.jobCap || 0, maxresultrows: sc.maxresultrows || 1000 });
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lx-stress-' + name + '-'));
     const prefix = name.replace(/[^a-z0-9]/g, '_');
@@ -247,7 +309,11 @@ try {
     const res = { name, secs, faults: st.faults, dispatches: st.dispatches, leftoverJobs: st.jobs.length };
     if (crash) { res.ok = false; res.fatal = crash; results.push(res); console.log(JSON.stringify(res)); continue; }
     Object.assign(res, { resumes: r.resumes, pauses: r.pauses, checkpointMaxChars: r.cps.stats?.maxChars });
-    if (r.fatal) {
+    if (sc.expectFatal) {
+      res.ok = !!r.fatal && sc.expectFatal.test(r.fatal) && secs < 300;
+      res.fatal = r.fatal;
+      sc.ignoreLeftoverJobs = true;
+    } else if (r.fatal) {
       res.ok = false;
       res.fatal = r.fatal;
     } else if (sc.partial) {
@@ -270,6 +336,7 @@ try {
       res.warningSamples = [...new Set(r.manifest.warnings.map((w) => w.replace(/\[.*?\)/, '[..)').replace(/[\d,]+ rows/, 'N rows')))].slice(0, 3);
       res.ok = report.ok && (sc.expectTruncation ? report.missing > 0 && res.warnings > 0 : sc.expectWarnings ? res.warnings > 0 && r.resumes === 0 : sc.expectResumes ? r.resumes === sc.expectResumes : res.warnings === 0 || r.pauses > 0 || r.resumes > 0 || r.crashes > 0 ||
         (sc.allowWarnings && r.manifest.warnings.every((w) => sc.allowWarnings.test(w))));
+      if (sc.expectPageShrink) { res.pageShrinkLogged = r.logs.some((l) => /too large for the browser/.test(l)); res.ok = res.ok && res.pageShrinkLogged && res.warnings === 0; }
       res.resumeErrors = [...new Set(r.errors.map((e) => e.replace(/mock\.\d+/g, 'mock.N')))].slice(0, 3);
     }
     res.leftoverJobsOk = res.leftoverJobs === 0 || !!sc.ignoreLeftoverJobs;
