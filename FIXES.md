@@ -94,6 +94,7 @@ Found with a 200,448,000-row export (10 days at 20M/day, about 440 bytes a row, 
 | 8.2 | Each 4 MB block was compressed, hashed and written before the next one was prepared, so encoding and compression never overlapped. | One block may be in progress while the next is encoded; the gzip stream waits only for back-pressure. Blocks stay in order, and a failed write still stops the file at the next block or at close. | 10M-row run: 88,600 → 93,100 rows/s; unit, engine, Azure and browser tests |
 | 8.3 | Rows with non-ASCII text were encoded twice: once to measure their size and again when written. | The UTF-8 size is counted without encoding. | unit tests; checked against `TextEncoder` for surrogate pairs and lone surrogates |
 | 8.x | Result | The whole 200M-row export: 44.2 → **35.3 min** (75,600 → 94,700 rows/s), exact, app Verify passed. | `volume_browser.mjs` |
+| 8.5 | Test harness: the field-sample unit test checked for leftover jobs before the (deliberately unawaited) delete request landed, failing about 1 run in 5. | It waits up to 2 s for the delete. | 8 runs in a row |
 | 8.4 | Test harness: the Azure `resume-after-restart` scenario sometimes drew no storage faults at a 12% fault rate, so its own "a fault was injected" check failed although every row arrived. | Fault rate raised to 20%. | 3 runs in a row and seeds 1–5 |
 
 ## Known limits, not fixed
