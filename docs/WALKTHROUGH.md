@@ -27,3 +27,13 @@ Not shown, because they need a real Splunk or a real desktop: the Splunk page fr
 | Times picked with the date and time pickers, in the computer's time zone, with the UTC equivalents. | [12_time_picked_in_computer_zone.png](screenshots/12_time_picked_in_computer_zone.png) |
 | Relative times typed in the boxes. Splunk works these out when the export starts. | [13_time_relative.png](screenshots/13_time_relative.png) |
 | Times picked in another time zone. | [14_time_picked_in_another_zone.png](screenshots/14_time_picked_in_another_zone.png) |
+
+## Checking an export later, without the app
+
+Each export folder contains `<prefix>_verify.ps1`. In a PowerShell window in that folder:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\web_access_verify.ps1
+```
+
+It reports every missing file, wrong size or wrong SHA-256 checksum, then `RESULT: OK` or `RESULT: FAILED`.

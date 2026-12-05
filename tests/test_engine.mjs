@@ -687,3 +687,36 @@ test('retry: concurrent-search limit and outages are waited out; Retry-After is 
   assert.equal(await LX.retry(() => api4.dispatch({ search: 'search x' }), { baseDelay: 1 }), 's1');
   assert.ok(Date.now() - t0 >= 950, 'waited ' + (Date.now() - t0) + ' ms');
 });
+
+test('PowerShell verify script: lists every file with size and hash; the CLI writes the same script', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const parts = [
+    { file: 'web_part00001.csv.gz', bytes: 4217407, sha256: 'a1'.repeat(32), rows: 50000 },
+    { file: 'web_part00002.csv.gz', bytes: 291616, sha256: 'b2'.repeat(32), rows: 3456 },
+    { file: 'web_part00003.csv.gz', rows: 7 }   // checksums off: presence only
+  ];
+  const info = { exportId: 'lx-abc', finishedAt: '2026-12-05T00:00:00.000Z', partPattern: 'web_part*' };
+  const ps = LX.buildVerifyScript('web_verify.ps1', parts, info);
+  assert.ok(ps.includes("web_part00001.csv.gz\t4217407\t" + 'a1'.repeat(32) + "\t50000\r\n"));
+  assert.ok(ps.includes("web_part00003.csv.gz\t-\t-\t7\r\n'@\r\n"));
+  assert.ok(ps.includes('powershell -ExecutionPolicy Bypass -File ".\\web_verify.ps1"'));
+  assert.ok(ps.includes('Files:    3   Rows: 53463'));
+  assert.ok(ps.includes("$pattern = 'web_part*'"));
+  assert.ok(!/[^\r]\n/.test(ps), 'Windows line endings throughout');
+  assert.ok(/^[\x09\x0d\x0a\x20-\x7e]*$/.test(ps), 'plain ASCII, so no encoding questions in Windows PowerShell 5.1');
+  // Balanced quotes and braces outside the data block (a cheap syntax check; PowerShell is not available here).
+  const code = ps.replace(/@'[^]*?\r\n'@/, '').replace(/<#[^]*?#>/, '');
+  assert.equal((code.match(/\{/g) || []).length, (code.match(/\}/g) || []).length);
+  assert.equal((code.match(/\(/g) || []).length, (code.match(/\)/g) || []).length);
+  for (const line of code.split('\r\n')) {
+    assert.equal((line.match(/"/g) || []).length % 2, 0, line);
+    assert.equal((line.replace(/"[^"]*"/g, '').match(/'/g) || []).length % 2, 0, line);
+  }
+  const py = execFileSync('python3', ['-c', `
+import sys, json
+sys.path.insert(0, 'tools')
+import splunk_export as se
+sys.stdout.buffer.write(se.build_verify_script('web_verify.ps1', json.loads(sys.argv[1]), export_id='lx-abc', finished='2026-12-05T00:00:00.000Z', part_pattern='web_part*').encode())
+`, JSON.stringify(parts)], { cwd: new URL('..', import.meta.url).pathname, encoding: 'utf8' });
+  assert.equal(py, ps);
+});

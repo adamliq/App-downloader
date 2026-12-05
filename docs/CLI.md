@@ -113,3 +113,9 @@ Exit codes: `0` complete, `1` verify found problems, `2` some slices failed, `13
 ## Tested
 
 See [STRESS_TEST.md](STRESS_TEST.md#command-line-exporter) for the fault-injection, kill/resume and 115M-row scale results.
+
+## verify.ps1
+
+A finished export also contains `verify.ps1`, a PowerShell script listing every part file with its size and
+SHA-256. On Windows, `powershell -ExecutionPolicy Bypass -File .\verify.ps1` checks the folder without Python.
+`splunk-export verify` does the same and also checks row counts.

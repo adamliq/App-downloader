@@ -34,7 +34,7 @@
 })(typeof self !== 'undefined' ? self : this, function () {
   'use strict';
 
-  var VERSION = '1.7.0';
+  var VERSION = '1.8.0';
   var CHECKPOINT_VERSION = 2;
   var CHECKPOINT_KEY = 'large_export:checkpoint:v2';
   var INTERNAL_KEEP = { _time: true, _raw: true };
@@ -1624,12 +1624,127 @@
     var ms = await ctx.sinkFactory.open(cfg2.prefix + '_manifest.json');
     await ms.write(new TextEncoder().encode(JSON.stringify(manifest, null, 2) + '\n'));
     await ms.close();
+    // A PowerShell script that checks the files without the app. A convenience:
+    // if it cannot be saved (some policies block script files) the export still succeeds.
+    try {
+      await withTimeout((async function () {
+        var vname = cfg2.prefix + '_verify.ps1';
+        var vs = await ctx.sinkFactory.open(vname);
+        await vs.write(new TextEncoder().encode(buildVerifyScript(vname, manifest.parts.map(function (p, i) {
+          return { file: p.file, rows: p.rows, bytes: p.bytes !== undefined ? p.bytes : (state.parts[i][2] || undefined), sha256: p.sha256 };
+        }), { exportId: manifest.exportId, finishedAt: manifest.finishedAt, partPattern: cfg2.prefix + '_part*' })));
+        await vs.close();
+      })(), 30000, 'Writing the verify script');
+      log('info', 'Saved ' + cfg2.prefix + '_verify.ps1: run it in PowerShell to check that every file is present and matches its checksum.');
+    } catch (e) {
+      if (isAbort(e)) throw e;
+      log('warn', 'Could not save the PowerShell verify script (' + e.message + '). The export itself is complete; "Verify a folder" still works.');
+    }
     checkpoints.clear();
     await cleanupJobs(api, state.exportId, cfg2.sid || null, log);
     emitProgress({ phase: 'done' });
     log('info', 'Done: ' + manifest.rows.toLocaleString() + ' rows in ' + manifest.parts.length + ' file(s)');
     await writeLogFile();
     return manifest;
+  }
+
+  // ------------------------------------------------------------------
+  // PowerShell script saved with every export: checks, without the app or
+  // Splunk, that every file is present and has the recorded size and SHA-256.
+  // (tools/splunk_export.py writes the same script; keep the two in step.)
+  // ------------------------------------------------------------------
+
+  /** scriptName: the file name it is saved under; parts: [{ file, bytes?, sha256?, rows }]; partPattern: wildcard for "extra file" detection, or ''. */
+  function buildVerifyScript(scriptName, parts, info) {
+    info = info || {};
+    var rows = 0;
+    var list = parts.map(function (p) {
+      rows += p.rows || 0;
+      return [p.file, p.bytes === undefined || p.bytes === null ? '-' : String(p.bytes), p.sha256 || '-', String(p.rows || 0)].join('\t');
+    });
+    var lines = [
+      '<#',
+      'Large Export: verify this export.',
+      '',
+      'Checks that every exported file is in this folder, has the recorded size',
+      'and the recorded SHA-256 checksum. Needs nothing but Windows PowerShell.',
+      '',
+      'Run it from a PowerShell window:',
+      '    powershell -ExecutionPolicy Bypass -File ".\\' + scriptName + '"',
+      '',
+      'Exit code: 0 = everything matches, 1 = something is missing or different.',
+      '',
+      'Export:   ' + (info.exportId || '-'),
+      'Finished: ' + (info.finishedAt || '-'),
+      'Files:    ' + parts.length + '   Rows: ' + rows,
+      '#>',
+      "$ErrorActionPreference = 'Stop'",
+      '$dir = Split-Path -Parent $MyInvocation.MyCommand.Path',
+      '',
+      '# One line per file: name <TAB> size in bytes <TAB> SHA-256 <TAB> rows   ("-" = not recorded)',
+      "$list = @'"
+    ].concat(list, [
+      "'@",
+      '',
+      "$items = @($list -split \"`r?`n\" | Where-Object { $_.Trim() -ne '' })",
+      '$known = @{}',
+      '$ok = 0; $missing = 0; $wrongSize = 0; $wrongHash = 0; $notHashed = 0; $n = 0',
+      'foreach ($line in $items) {',
+      '    $f = $line -split "`t"',
+      '    $name = $f[0]; $size = $f[1]; $sha = $f[2]',
+      '    $known[$name] = $true',
+      '    $n++',
+      "    Write-Progress -Activity 'Verifying export' -Status \"$n of $($items.Count): $name\" -PercentComplete ([int](100 * ($n - 1) / $items.Count))",
+      '    $path = Join-Path $dir $name',
+      '    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {',
+      '        Write-Host "MISSING      $name" -ForegroundColor Red',
+      '        $missing++',
+      '        continue',
+      '    }',
+      "    if ($size -ne '-') {",
+      '        $len = (Get-Item -LiteralPath $path).Length',
+      '        if ($len -ne [int64]$size) {',
+      '            Write-Host "WRONG SIZE   $name  ($len bytes, expected $size)" -ForegroundColor Red',
+      '            $wrongSize++',
+      '            continue',
+      '        }',
+      '    }',
+      "    if ($sha -ne '-') {",
+      '        $actual = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash',
+      '        if ($actual -ne $sha) {',
+      '            Write-Host "WRONG HASH   $name  ($($actual.ToLower()), expected $sha)" -ForegroundColor Red',
+      '            $wrongHash++',
+      '            continue',
+      '        }',
+      '    } else {',
+      '        $notHashed++',
+      '    }',
+      '    $ok++',
+      '}',
+      "Write-Progress -Activity 'Verifying export' -Completed",
+      '',
+      "$pattern = '" + (info.partPattern || '') + "'",
+      '$extra = @()',
+      "if ($pattern -ne '') {",
+      '    $extra = @(Get-ChildItem -LiteralPath $dir | Where-Object { -not $_.PSIsContainer -and $_.Name -like $pattern -and -not $known.ContainsKey($_.Name) })',
+      '    foreach ($e in $extra) { Write-Host "NOT IN LIST  $($e.Name)" -ForegroundColor Yellow }',
+      '}',
+      '',
+      '$problems = $missing + $wrongSize + $wrongHash',
+      "Write-Host ''",
+      'Write-Host "Files expected: $($items.Count)   OK: $ok   Missing: $missing   Wrong size: $wrongSize   Wrong hash: $wrongHash"',
+      'if ($notHashed -gt 0) { Write-Host "$notHashed file(s) have no recorded checksum (the export ran with checksums off): only presence and size were checked." -ForegroundColor Yellow }',
+      'if ($extra.Count -gt 0) { Write-Host "$($extra.Count) file(s) look like part of this export but are not in the list." -ForegroundColor Yellow }',
+      'if ($problems -eq 0) {',
+      "    Write-Host 'RESULT: OK - every file is present and matches.' -ForegroundColor Green",
+      '    exit 0',
+      '} else {',
+      '    Write-Host "RESULT: FAILED - $problems file(s) missing or different." -ForegroundColor Red',
+      '    exit 1',
+      '}',
+      ''
+    ]);
+    return lines.join('\r\n');
   }
 
   // ------------------------------------------------------------------
@@ -1758,7 +1873,7 @@
     entries.forEach(function (e) {
       if (known[e.name]) return;
       var ours = prefixes.some(function (pre) { return e.name.indexOf(pre) === 0; });
-      if (/\.crswap$/.test(e.name) || (ours && !/_log_[0-9_]+\.txt$/.test(e.name))) res.extras.push(e.name);
+      if (/\.crswap$/.test(e.name) || (ours && !/_log_[0-9_]+\.txt$/.test(e.name) && !/_verify\.ps1$/.test(e.name))) res.extras.push(e.name);
     });
     res.ok = res.problems.length === 0;
     return res;
@@ -2556,6 +2671,7 @@
     localIso: localIso,
     parseAbsoluteTime: parseAbsoluteTime,
     toSplunkTime: toSplunkTime,
+    buildVerifyScript: buildVerifyScript,
     zonedIso: zonedIso,
     zoneOffsetMinutes: zoneOffsetMinutes,
     utcText: utcText,

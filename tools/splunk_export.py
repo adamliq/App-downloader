@@ -56,7 +56,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = '2.1.0'
+VERSION = '2.2.0'
 INTERNAL_KEEP = {'_time', '_raw'}
 TRANSFORMING_RE = re.compile(r'\|\s*(stats|chart|timechart|top|rare|dedup|sort|head|tail|transaction|eventstats|streamstats|join|append|appendcols|tstats|inputlookup|rest|dbinspect|metadata|geostats|xyseries|untable)\b', re.I)
 PROGRESS_EVERY = 2000  # rows between progress/stop checks in workers
@@ -646,6 +646,107 @@ def export_slice(s):
 
 
 # ----------------------------------------------------------------------------
+# PowerShell verify script
+# ----------------------------------------------------------------------------
+
+VERIFY_PS1 = '\r\n'.join([
+    '<#',
+    'Large Export: verify this export.',
+    '',
+    'Checks that every exported file is in this folder, has the recorded size',
+    'and the recorded SHA-256 checksum. Needs nothing but Windows PowerShell.',
+    '',
+    'Run it from a PowerShell window:',
+    '    powershell -ExecutionPolicy Bypass -File ".\\@@NAME@@"',
+    '',
+    'Exit code: 0 = everything matches, 1 = something is missing or different.',
+    '',
+    'Export:   @@ID@@',
+    'Finished: @@FIN@@',
+    'Files:    @@FILES@@   Rows: @@ROWS@@',
+    '#>',
+    "$ErrorActionPreference = 'Stop'",
+    '$dir = Split-Path -Parent $MyInvocation.MyCommand.Path',
+    '',
+    '# One line per file: name <TAB> size in bytes <TAB> SHA-256 <TAB> rows   ("-" = not recorded)',
+    "$list = @'",
+    '@@LIST@@',
+    "'@",
+    '',
+    '$items = @($list -split "`r?`n" | Where-Object { $_.Trim() -ne \'\' })',
+    '$known = @{}',
+    '$ok = 0; $missing = 0; $wrongSize = 0; $wrongHash = 0; $notHashed = 0; $n = 0',
+    'foreach ($line in $items) {',
+    '    $f = $line -split "`t"',
+    '    $name = $f[0]; $size = $f[1]; $sha = $f[2]',
+    '    $known[$name] = $true',
+    '    $n++',
+    '    Write-Progress -Activity \'Verifying export\' -Status "$n of $($items.Count): $name" -PercentComplete ([int](100 * ($n - 1) / $items.Count))',
+    '    $path = Join-Path $dir $name',
+    '    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {',
+    '        Write-Host "MISSING      $name" -ForegroundColor Red',
+    '        $missing++',
+    '        continue',
+    '    }',
+    "    if ($size -ne '-') {",
+    '        $len = (Get-Item -LiteralPath $path).Length',
+    '        if ($len -ne [int64]$size) {',
+    '            Write-Host "WRONG SIZE   $name  ($len bytes, expected $size)" -ForegroundColor Red',
+    '            $wrongSize++',
+    '            continue',
+    '        }',
+    '    }',
+    "    if ($sha -ne '-') {",
+    '        $actual = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash',
+    '        if ($actual -ne $sha) {',
+    '            Write-Host "WRONG HASH   $name  ($($actual.ToLower()), expected $sha)" -ForegroundColor Red',
+    '            $wrongHash++',
+    '            continue',
+    '        }',
+    '    } else {',
+    '        $notHashed++',
+    '    }',
+    '    $ok++',
+    '}',
+    "Write-Progress -Activity 'Verifying export' -Completed",
+    '',
+    "$pattern = '@@PAT@@'",
+    '$extra = @()',
+    "if ($pattern -ne '') {",
+    '    $extra = @(Get-ChildItem -LiteralPath $dir | Where-Object { -not $_.PSIsContainer -and $_.Name -like $pattern -and -not $known.ContainsKey($_.Name) })',
+    '    foreach ($e in $extra) { Write-Host "NOT IN LIST  $($e.Name)" -ForegroundColor Yellow }',
+    '}',
+    '',
+    '$problems = $missing + $wrongSize + $wrongHash',
+    "Write-Host ''",
+    'Write-Host "Files expected: $($items.Count)   OK: $ok   Missing: $missing   Wrong size: $wrongSize   Wrong hash: $wrongHash"',
+    'if ($notHashed -gt 0) { Write-Host "$notHashed file(s) have no recorded checksum (the export ran with checksums off): only presence and size were checked." -ForegroundColor Yellow }',
+    'if ($extra.Count -gt 0) { Write-Host "$($extra.Count) file(s) look like part of this export but are not in the list." -ForegroundColor Yellow }',
+    'if ($problems -eq 0) {',
+    "    Write-Host 'RESULT: OK - every file is present and matches.' -ForegroundColor Green",
+    '    exit 0',
+    '} else {',
+    '    Write-Host "RESULT: FAILED - $problems file(s) missing or different." -ForegroundColor Red',
+    '    exit 1',
+    '}',
+    '',
+])
+
+
+def build_verify_script(script_name, parts, export_id=None, finished=None, part_pattern=''):
+    """The PowerShell script saved with every export (the same script the Splunk app writes;
+    keep the two in step). parts: [{'file', 'bytes', 'sha256', 'rows'}]."""
+    rows = sum(p.get('rows') or 0 for p in parts)
+    listing = '\r\n'.join('\t'.join([p['file'], '-' if p.get('bytes') is None else str(p['bytes']), p.get('sha256') or '-',
+                                      str(p.get('rows') or 0)]) for p in parts)
+    out = VERIFY_PS1
+    for k, v in (('@@NAME@@', script_name), ('@@ID@@', export_id or '-'), ('@@FIN@@', finished or '-'), ('@@PAT@@', part_pattern),
+                 ('@@FILES@@', str(len(parts))), ('@@ROWS@@', str(rows))):
+        out = out.replace(k, v)
+    return out.replace('@@LIST@@', listing)
+
+
+# ----------------------------------------------------------------------------
 # Orchestration
 # ----------------------------------------------------------------------------
 
@@ -793,6 +894,16 @@ class Exporter:
         raw = sum(p['bytes_uncompressed'] for s in m['slices'] for p in s['parts'])
         m.update(complete=not failed, rows=rows, files=files, bytes=size, bytes_uncompressed=raw, finished=iso(time.time()))
         self.save(m)
+        if failed and os.path.exists(os.path.join(self.a.out, 'verify.ps1')):
+            os.remove(os.path.join(self.a.out, 'verify.ps1'))   # never leave a script that describes another state
+        if not failed:
+            # Checks the files without this tool: present, right size, right SHA-256.
+            try:
+                parts = [p for s in m['slices'] for p in s['parts']]
+                with open(os.path.join(self.a.out, 'verify.ps1'), 'w', newline='') as f:
+                    f.write(build_verify_script('verify.ps1', parts, finished=m.get('finished'), part_pattern=self.a.prefix + '_s*'))
+            except OSError as e:
+                log('could not write verify.ps1: %s' % e)
         el = time.time() - self.t0
         log('%s: %s rows, %d file(s), %s on disk (%s uncompressed), %s, %s rows/s' % (
             'Done' if not failed else 'Finished with %d failed slice(s); re-run to retry them' % len(failed),
