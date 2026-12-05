@@ -16,7 +16,7 @@ Screenshots of each step a user goes through. They were taken in headless Chromi
 | 10 | Optional settings: raw events, oldest first, automatic slice sizing, count check. | [10_optional_settings.png](screenshots/10_optional_settings.png) |
 | 11 | Exporting the results of an existing job instead (also reachable by link: `?sid=...`). | [11_export_an_existing_job.png](screenshots/11_export_an_existing_job.png) |
 
-What ends up in the folder: [folder_contents.txt](screenshots/folder_contents.txt). The part files, the manifest, and one log file per run (two here, because the export was paused and resumed).
+What ends up in the folder: [folder_contents.txt](screenshots/folder_contents.txt). The part files, the manifest, the checksum file, the verify script, and one log file per run (two here, because the export was paused and resumed).
 
 Not shown, because they need a real Splunk or a real desktop: the Splunk page frame, the browser's folder picker and permission prompts, the desktop notification, and the **Large Export audit** dashboard.
 
@@ -27,6 +27,12 @@ Not shown, because they need a real Splunk or a real desktop: the Splunk page fr
 | Times picked with the date and time pickers, in the computer's time zone, with the UTC equivalents. | [12_time_picked_in_computer_zone.png](screenshots/12_time_picked_in_computer_zone.png) |
 | Relative times typed in the boxes. Splunk works these out when the export starts. | [13_time_relative.png](screenshots/13_time_relative.png) |
 | Times picked in another time zone. | [14_time_picked_in_another_zone.png](screenshots/14_time_picked_in_another_zone.png) |
+
+## Form features added in 1.9.0
+
+| | Screenshot |
+|---|---|
+| Saved settings, a loaded saved search, quick ranges, the range summary, picked fields, TSV output and two queued exports. | [15_form_features.png](screenshots/15_form_features.png) |
 
 ## Checking an export later, without the app
 

@@ -203,5 +203,25 @@ class UnitTest(unittest.TestCase):
             list(splunk_export.iter_json_stream(io.BytesIO(b'{"a":1}{"b":')))
 
 
+
+class WaitTests(unittest.TestCase):
+    def test_busy_and_outage_wait_by_time_not_tries(self):
+        E = splunk_export.SplunkError
+        st = {}
+        busy = E('HTTP 503', retryable=True, busy=True)
+        self.assertEqual([splunk_export.wait_for(busy, st, 1) for _ in range(6)], [2, 4, 8, 16, 30, 30])
+        st['busy_since'] -= splunk_export.BUSY_PATIENCE + 1
+        self.assertIsNone(splunk_export.wait_for(busy, st, 1))
+        st = {}
+        plain = E('HTTP 500', retryable=True)
+        self.assertEqual([splunk_export.wait_for(plain, st, 2) for _ in range(3)], [2, 4, None])
+        self.assertEqual(splunk_export.wait_for(E('HTTP 429', retryable=True, retry_after=45), {}, 2), 45)
+        self.assertEqual(splunk_export.wait_for(E('HTTP 429', retryable=True, retry_after=9999), {}, 2), splunk_export.RETRY_AFTER_MAX)
+        self.assertIsNone(splunk_export.wait_for(E('HTTP 400'), {}, 5))
+
+    def test_html_is_stripped_from_error_text(self):
+        self.assertEqual(splunk_export.plain_text('<html><head><style>b{}</style><title>503 Down</title></head>\n<body><h1>Try later</h1></body></html>'),
+                         '503 Down Try later')
+
 if __name__ == '__main__':
     unittest.main()

@@ -29,14 +29,24 @@ chosen with the pickers. The time zone of the pickers can be chosen (default:
 the computer's), and the form shows Earliest and Latest in UTC.
 
 Other features: Estimate (rows, size, files) before starting; automatic slice
-sizing from an event count; newest-first or oldest-first row order; CSV, JSON
-Lines or raw events; SHA-256 checksums in the manifest and "Verify a folder";
+sizing from an event count; newest-first or oldest-first row order; CSV, TSV,
+JSON Lines or raw events; _time as ISO text or epoch; Excel-friendly CSV; SHA-256 checksums in the manifest and "Verify a folder";
 a log file saved with the export; the form can be prefilled from a link
 (?search=...&earliest=...&latest=... or ?sid=...).
 
 Every export also contains <prefix>_verify.ps1, a PowerShell script that checks
 that all files are present and match their SHA-256 checksums. Run it with:
 powershell -ExecutionPolicy Bypass -File .\<prefix>_verify.ps1
+
+The folder also gets <prefix>_sha256.txt for "sha256sum -c", and, while an
+export is unfinished, <prefix>_resume.json. "Resume from a folder" continues
+an export from that file, also on another computer.
+
+Also on the form: quick time ranges, the range length and slice count, the
+Splunk profile time zone, "Since the last export", loading a saved search,
+picking fields from a sample, saved settings, and a queue of exports that run
+one after another into one folder. Before an export starts the app reads your
+role's search limits and lowers "Parallel jobs" if needed.
 
 Admins: restrict who can export with the app's or view's read permission.
 The "Large Export audit" dashboard (admins only) lists exports found in the

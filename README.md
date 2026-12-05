@@ -19,7 +19,7 @@ See [docs/RESEARCH.md](docs/RESEARCH.md) for the problem analysis and the other 
 
 ### Install
 ```bash
-./tools/package_app.sh          # -> dist/large_export-1.8.0.spl (a built copy is committed in dist/)
+./tools/package_app.sh          # -> dist/large_export-1.9.0.spl (a built copy is committed in dist/)
 ```
 - **Splunk Cloud**: Apps → Manage Apps → *Upload App* (private app). It goes through automated vetting. The app has no Python, no REST handlers, no inputs and no outbound connections, only a Simple XML dashboard with a JS/CSS file.
 - **Splunk Enterprise**: Apps → Install app from file, or untar into `$SPLUNK_HOME/etc/apps/`.
@@ -28,7 +28,7 @@ See [docs/RESEARCH.md](docs/RESEARCH.md) for the problem analysis and the other 
 Open **Large Export** from the app menu.
 
 1. Enter the SPL, the time range and a **slice size**. Each slice runs as its own search job. Pick a size where a slice returns well under a few million rows (e.g. `15m` to `1h` for busy indexes).
-2. Pick the output: CSV, JSON Lines or raw events (`_raw` only), gzip, row order (newest or oldest first), split every *N* GB and/or *N* rows, an optional fixed field list.
+2. Pick the output: CSV, TSV, JSON Lines or raw events (`_raw` only), `_time` as ISO text or epoch seconds, an optional byte order mark so Excel reads CSV as UTF-8, gzip, row order (newest or oldest first), split every *N* GB and/or *N* rows, an optional fixed field list.
    Optional: **Estimate** first. It counts the events and samples their size, then shows the expected rows, size, files and search jobs.
 3. Click **Choose folder & start** (Chrome/Edge). Files stream straight to disk, so memory stays flat even for very large exports. In other browsers, **Start (download parts)** downloads each part as it completes (each part is held in memory first, so keep parts ≤ 250MB).
 4. **Pause** at any time. A **Resume** banner shows up on the page, even after a reload. It continues in the same folder; Edge may ask you to allow access again.
@@ -37,11 +37,28 @@ Open **Large Export** from the app menu.
 
 Or switch to **Results of an existing job (SID)** to page out a job you already ran.
 
-Output: `prefix_part00001.csv.gz`, `prefix_part00002.csv.gz`, … plus `prefix_manifest.json` (row count, size and SHA-256 of every file, and any warnings) and `prefix_log_<time>.txt` (the log of each run).
+Output: `prefix_part00001.csv.gz`, `prefix_part00002.csv.gz`, … plus `prefix_manifest.json` (row count, size and SHA-256 of every file, the resolved time range, rows per slice, and any warnings), `prefix_sha256.txt` (for `sha256sum -c`), `prefix_verify.ps1` and `prefix_log_<time>.txt` (the log of each run). While an export is unfinished the folder also holds `prefix_resume.json`.
 
 **Verify a folder** re-reads a finished export and checks every file against the manifest: present, right size, right SHA-256, no leftovers.
 
 **Time range.** Earliest and Latest take Splunk relative times (`-7d@d`, `@d`, `now`), or pick a date and time with the pickers under each box. "Time zone for picked times" sets the zone of the pickers: this computer's zone (the default), UTC, or any named zone. The form shows what Earliest and Latest are in UTC. Picked times are sent to Splunk as exact epoch times, so the user's Splunk time-zone preference does not shift them. Changing the zone keeps the picked clock time.
+
+**New in 1.9.0.**
+
+| Feature | What it does |
+|---|---|
+| Quick ranges | Buttons for last 24 hours, today, yesterday, last 7 or 30 days, last month. |
+| Range summary | Shows the length of the range and how many slices it makes, and says so if Earliest is not before Latest. |
+| Splunk profile time zone | The time zone from your Splunk preferences is offered for the pickers. |
+| Since the last export | One click sets Earliest to the exact end of the last finished export and Latest to `now`. |
+| Load a saved search | Fills the search and time range from one of your reports. |
+| Pick fields | Samples 1,000 events and lists their fields with tick boxes. |
+| Saved settings | Save the form under a name and load it later (kept in this browser). |
+| Queue | Add several exports, then run them one after another into one folder. |
+| Resume from a folder | An unfinished export can be continued from its `prefix_resume.json`, on another computer or after browser data was cleared. |
+| Role check | Before starting, reads your role's search limits, logs them, and lowers "Parallel jobs" if the role allows fewer. |
+| Search limit | If Splunk refuses searches because too many are running, the export runs fewer at once for the rest of the run. |
+| Page size | The first results page is small; later pages are sized from the rows seen (about 64 MB each). |
 
 **How it works.**
 
@@ -53,7 +70,7 @@ The steps are explained in [docs/HOW_IT_WORKS.md](docs/HOW_IT_WORKS.md).
 
 **When Splunk misbehaves.** The export waits out a lost connection or a Splunk restart (up to 10 minutes), a full search queue (up to 30 minutes) and `Retry-After`; it re-runs searches that fail or disappear; and it never treats a sign-in page or a cut-off answer as "no data". See [FIXES.md](FIXES.md).
 
-**Limits.** Tested to 230 million rows (80 GB) in one export. A single event over about 500 MB cannot be read by a browser; a results page that large is fetched again in smaller pieces automatically. Keep an export under about 50,000 files. See [docs/STRESS_TEST.md](docs/STRESS_TEST.md#limits-app-161).
+**Limits.** Tested to 230 million rows (80 GB) in one export. A single event over about 500 MB cannot be read by a browser; a results page that large is fetched again in smaller pieces automatically. With checksums on, the browser's own checkpoint fills at about 63,000 files; from 1.9.0 the resume file in the folder still allows a resume beyond that. See [docs/STRESS_TEST.md](docs/STRESS_TEST.md#limits-app-161).
 
 **Links.** The form can be prefilled from a URL, for example from a dashboard or a bookmark: `.../app/large_export/large_export?search=index%3Dweb&earliest=-7d%40d&latest=%40d` (also `slice`, `format`, `order`, `fields`, `prefix`, `app`), or `?sid=<job id>` to export an existing job. The last settings used are remembered in the browser.
 
@@ -121,7 +138,7 @@ The package passes Splunk AppInspect 4.4.0 with no errors, failures or warnings,
 
 ```bash
 pip install splunk-appinspect
-splunk-appinspect inspect dist/large_export-1.8.0.spl --mode precert --included-tags cloud --included-tags private_app
+splunk-appinspect inspect dist/large_export-1.9.0.spl --mode precert --included-tags cloud --included-tags private_app
 ```
 
 This is the same static check Splunk Cloud runs when you upload a private app. It is not a substitute for installing it on your stack.

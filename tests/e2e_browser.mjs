@@ -57,7 +57,9 @@ try {
   assert.ok(logFile, 'log file saved next to the export');
   assert.match(folder[logFile], /INFO Done: 1,440 rows/);
   const names = Object.keys(folder).filter((n) => n !== logFile).sort();
-  assert.deepEqual(names, ['web_manifest.json', 'web_part00001.csv.gz', 'web_part00002.csv.gz', 'web_part00003.csv.gz', 'web_part00004.csv.gz', 'web_verify.ps1']);
+  assert.deepEqual(names, ['web_manifest.json', 'web_part00001.csv.gz', 'web_part00002.csv.gz', 'web_part00003.csv.gz', 'web_part00004.csv.gz', 'web_sha256.txt', 'web_verify.ps1']);
+  assert.match(await page.textContent('.lx-log'), /Signed in as tester\. Your role allows 10 concurrent search\(es\) and 500 MB/);
+  assert.equal(folder['web_sha256.txt'].trim().split('\n').length, 4);
   // The PowerShell verify script lists every data file with the size and SHA-256 the file really has on disk.
   const onDisk = await page.evaluate(async () => {
     const dir = await (await navigator.storage.getDirectory()).getDirectoryHandle('export-test');
@@ -331,6 +333,152 @@ try {
   await ctx3.close();
   await fetch(origin + '/_mock?' + new URLSearchParams({ reset: 1 }));
   console.log('bad weather in the browser OK: ' + JSON.stringify(faults10));
+
+  // ---- 11. Form features of 1.9.0 ----
+  await fetch(origin + '/_mock?' + new URLSearchParams({ reset: 1 }));
+  const ctx4 = await browser.newContext({ timezoneId: 'Australia/Sydney', locale: 'en-AU' });
+  const p4 = await ctx4.newPage();
+  p4.on('pageerror', (e) => { throw e; });
+  let promptAnswer = 'Nightly web';
+  p4.on('dialog', (d) => (d.type() === 'prompt' ? d.accept(promptAnswer) : d.accept()));
+  await p4.addInitScript(() => {
+    window.showDirectoryPicker = async () => (await navigator.storage.getDirectory()).getDirectoryHandle('features-test', { create: true });
+  });
+  await p4.goto(page_url);
+  const logText = () => p4.textContent('.lx-log');
+  const readDir = () => p4.evaluate(async () => {
+    const dir = await (await navigator.storage.getDirectory()).getDirectoryHandle('features-test');
+    const out = {};
+    for await (const [name, h] of dir.entries()) {
+      const f = await h.getFile();
+      out[name] = name.endsWith('.gz') ? new TextDecoder('utf-8', { ignoreBOM: true }).decode(await new Response(f.stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer()) : await f.text();
+    }
+    return out;
+  });
+  // Quick ranges and the range summary.
+  await p4.click('.lx-q[data-e="-1d@d"]');
+  assert.deepEqual([await p4.inputValue('input[name=earliest]'), await p4.inputValue('input[name=latest]')], ['-1d@d', '@d']);
+  assert.equal(await p4.textContent('.lx-range'), '');
+  await p4.fill('.lx-dt[data-for=earliest]', '2023-11-15T06:00');
+  await p4.fill('.lx-dt[data-for=latest]', '2023-11-15T08:00');
+  await p4.fill('input[name=slice]', '30m');
+  assert.equal(await p4.textContent('.lx-range'), 'Range: 2h 00m = 4 slices of 30 min');
+  await p4.fill('.lx-dt[data-for=latest]', '2023-11-15T05:00');
+  assert.match(await p4.textContent('.lx-range'), /Earliest is not before Latest/);
+  await p4.fill('.lx-dt[data-for=latest]', '2023-11-15T08:00');
+  // The time zone from the Splunk preferences is offered.
+  await p4.waitForSelector('option.lx-splunk-tz', { state: 'attached' });
+  assert.equal(await p4.textContent('option.lx-splunk-tz'), 'Splunk profile (Europe/Berlin)');
+  assert.equal(await p4.inputValue('select[name=timeZone]'), '');
+  // A saved search fills the form.
+  await p4.click('.lx-saved-load');
+  await p4.waitForSelector('.lx-saved:not([hidden])');
+  await p4.selectOption('.lx-saved', { label: 'Errors last week' });
+  assert.deepEqual([await p4.inputValue('textarea[name=search]'), await p4.inputValue('input[name=earliest]'), await p4.inputValue('input[name=latest]')], ['index=main status=500', '-7d@d', '@d']);
+  // Pick fields from a sample.
+  await p4.fill('textarea[name=search]', 'index=main');
+  await p4.fill('input[name=earliest]', String(1700000000 - 7200));
+  await p4.fill('input[name=latest]', '1700000000');
+  await p4.click('.lx-fields-pick');
+  await p4.waitForSelector('.lx-fields-list:not([hidden]) input[value=host]');
+  await p4.check('.lx-fields-list input[value=_time]');
+  await p4.check('.lx-fields-list input[value=host]');
+  await p4.check('.lx-fields-list input[value=_raw]');
+  await p4.uncheck('.lx-fields-list input[value=host]');
+  await p4.check('.lx-fields-list input[value=status]');
+  assert.equal(await p4.inputValue('input[name=fieldList]'), '_time, _raw, status');
+  // TSV, epoch times and the Excel byte order mark.
+  await p4.selectOption('select[name=format]', 'tsv');
+  await p4.selectOption('select[name=timeFormat]', 'epoch');
+  await p4.check('input[name=bom]');
+  await p4.fill('input[name=slice]', '1h');
+  await p4.fill('input[name=prefix]', 'tsv');
+  // Save these settings under a name.
+  await p4.click('.lx-profile-save');
+  assert.equal(await p4.inputValue('.lx-profile'), 'Nightly web');
+  await p4.click('.lx-start-folder');
+  await p4.waitForFunction(() => /Done: 720 rows/.test(document.querySelector('.lx-log').textContent), null, { timeout: 60000 });
+  await p4.waitForFunction(() => !document.querySelector('.lx-since-last').hidden);
+  let files = await readDir();
+  const tsv = files['tsv_part00001.tsv.gz'];
+  assert.ok(tsv.startsWith('\uFEFF_time\t_raw\tstatus\n'), JSON.stringify(tsv.slice(0, 60)));
+  const firstRow = tsv.split('\n')[1].split('\t');
+  assert.equal(firstRow[0], '1699999990.000');
+  assert.match(firstRow[1], /^event 169999999 status=\d+ msg="hello, \\?"world\\?""$/);
+  assert.equal(tsv.trim().split('\n').length, 721);
+  const man11 = JSON.parse(files['tsv_manifest.json']);
+  assert.deepEqual(man11.range, { earliest: 1699992800, latest: 1700000000 });
+  assert.deepEqual(man11.sliceDetail, [{ earliest: 1699996400, latest: 1700000000, rows: 360 }, { earliest: 1699992800, latest: 1699996400, rows: 360 }]);
+  assert.ok(!('tsv_resume.json' in files), 'no resume file after a finished export');
+  // "Since the last export" continues exactly where that one ended.
+  assert.match(await p4.textContent('.lx-since-last'), /Since the last export \(2023-11-14 22:13:20 UTC\)/);
+  await p4.click('.lx-since-last');
+  assert.deepEqual([await p4.inputValue('input[name=earliest]'), await p4.inputValue('input[name=latest]')], ['1700000000', 'now']);
+  // The saved settings come back after changing the form.
+  await p4.selectOption('select[name=format]', 'csv');
+  await p4.fill('textarea[name=search]', 'index=other');
+  await p4.selectOption('.lx-profile', 'Nightly web');
+  assert.deepEqual([await p4.inputValue('select[name=format]'), await p4.inputValue('textarea[name=search]'), await p4.inputValue('input[name=prefix]'), await p4.isChecked('input[name=bom]')], ['tsv', 'index=main', 'tsv', true]);
+  await p4.reload();
+  assert.ok((await p4.locator('.lx-profile option').allTextContents()).includes('Nightly web'));
+  // Queue: two exports, one folder.
+  await p4.fill('textarea[name=search]', 'index=main');
+  await p4.fill('input[name=earliest]', String(1700000000 - 3600));
+  await p4.fill('input[name=latest]', '1700000000');
+  await p4.selectOption('select[name=format]', 'csv');
+  await p4.fill('input[name=prefix]', '');
+  await p4.click('.lx-queue-add');
+  await p4.waitForFunction(() => /Give the export a file name prefix/.test(document.querySelector('.lx-log').textContent));
+  await p4.fill('input[name=prefix]', 'q1');
+  await p4.click('.lx-queue-add');
+  await p4.click('.lx-queue-add');
+  await p4.waitForFunction(() => /already has an export with the prefix "q1"/.test(document.querySelector('.lx-log').textContent));
+  await p4.fill('input[name=earliest]', String(1700000000 - 7200));
+  await p4.selectOption('select[name=format]', 'jsonl');
+  await p4.fill('input[name=prefix]', 'q2');
+  await p4.click('.lx-queue-add');
+  assert.equal(await p4.textContent('.lx-queue-run'), 'Run queue (2)');
+  assert.equal(await p4.locator('.lx-queue-item').count(), 2);
+  await p4.click('.lx-queue-run');
+  await p4.waitForFunction(() => /Queue: all 2 export\(s\) finished/.test(document.querySelector('.lx-log').textContent), null, { timeout: 120000 });
+  files = await readDir();
+  assert.deepEqual([JSON.parse(files['q1_manifest.json']).rows, JSON.parse(files['q2_manifest.json']).rows], [360, 720]);
+  assert.ok('q1_part00001.csv.gz' in files && 'q2_part00001.jsonl.gz' in files);
+  assert.equal(await p4.locator('.lx-queue-item').count(), 0);
+  assert.equal(await p4.textContent('.lx-queue-run'), 'Run queue');
+  // Resume from the resume file in the folder, after the browser has forgotten the export.
+  await fetch(origin + '/_mock?' + new URLSearchParams({ opts: JSON.stringify({ slow_polls: 2 }) }));
+  await p4.fill('textarea[name=search]', 'index=main');
+  await p4.fill('input[name=earliest]', String(1700000000 - 6 * 3600));
+  await p4.fill('input[name=latest]', '1700000000');
+  await p4.fill('input[name=slice]', '15m');
+  await p4.selectOption('select[name=format]', 'csv');
+  await p4.fill('input[name=maxRows]', '300');
+  await p4.fill('input[name=pageSize]', '100');
+  await p4.fill('input[name=prefix]', 'rf');
+  await p4.click('.lx-start-folder');
+  await p4.waitForFunction(() => /\b[3-9] file\(s\)/.test(document.querySelector('.lx-stats').textContent), null, { timeout: 60000 });
+  await p4.click('.lx-stop');
+  await p4.waitForFunction(() => /Paused\./.test(document.querySelector('.lx-log').textContent));
+  files = await readDir();
+  const resumeState = JSON.parse(files['rf_resume.json']);
+  assert.ok(resumeState.parts.length >= 3 && resumeState.config.prefix === 'rf');
+  await p4.evaluate(() => { for (const k of Object.keys(localStorage)) if (k.startsWith('large_export:checkpoint')) localStorage.removeItem(k); });
+  await p4.reload();
+  assert.ok(await p4.isHidden('.lx-resume'), 'the browser no longer knows about the export');
+  await p4.click('.lx-resume-folder');
+  await p4.waitForFunction(() => /Done: 2,160 rows/.test(document.querySelector('.lx-log').textContent), null, { timeout: 120000 });
+  assert.match(await logText(), /Resuming export "rf"/);
+  files = await readDir();
+  assert.ok(!('rf_resume.json' in files));
+  const rfRows = Object.keys(files).filter((n) => /^rf_part.*\.gz$/.test(n)).map((n) => files[n].trim().split('\n').length - 1).reduce((a, b) => a + b, 0);
+  assert.equal(rfRows, 2160);
+  await p4.click('.lx-verify');
+  await p4.waitForFunction(() => /Verified:|Verification failed/.test(document.querySelector('.lx-log').textContent), null, { timeout: 60000 });
+  assert.match(await logText(), /Verified: /);
+  await ctx4.close();
+  await fetch(origin + '/_mock?' + new URLSearchParams({ reset: 1 }));
+  console.log('1.9.0 form features OK');
   console.log('E2E PASS');
 } finally {
   await browser.close();

@@ -197,6 +197,19 @@ def sc_bad_weather(mock, out):
         m.get('rows', 0), m.get('files', 0), faults, log.count('retrying'), problems[:3] or log[-400:])
 
 
+def sc_busy(mock, out):
+    """Concurrent search limit (503), Retry-After and a gateway outage are waited out, with --retries 1 (FIXES.md)."""
+    opts = {'step': 2, 'busy_dispatches': 12, 'error_rate': 0.02, 'retry_after': 1, 'outage_after': 80, 'outage_secs': 4}
+    mock.ctl(reset=1, opts=opts)
+    rc, log = run_cli(cli_args(mock, out, '--search', 'index=main', '--earliest', str(NOW - 12 * H), '--latest', str(NOW),
+                               '--slice', '5m', '--parallel', '4', '--split-size', '200KB', '--retries', '3'))
+    m, problems = check_export(out, opts)
+    faults = mock.ctl()['faults']
+    ok = (rc == 0 and not problems and faults.get('busy', 0) == 12 and faults.get('outage', 0) > 0
+          and 'concurrent search limit' in log and '<html' not in log.lower())
+    return ok, 'rows=%d files=%d faults=%s %s' % (m.get('rows', 0), m.get('files', 0), faults, problems[:3] or log[-400:])
+
+
 def sc_stalls(mock, out):
     """Streams that stop sending (connection stays open) must be detected by --timeout and retried."""
     opts = {'step': 2, 'stream_stall_rate': 0.15}
@@ -335,7 +348,7 @@ def _mb(n):
     return '%.1f MB' % (n / 2 ** 20)
 
 
-SCENARIOS = {'chaos': sc_chaos, 'bad-weather': sc_bad_weather, 'stalls': sc_stalls, 'ctrl-c': sc_ctrl_c, 'kill-9': sc_kill9,
+SCENARIOS = {'chaos': sc_chaos, 'bad-weather': sc_bad_weather, 'busy': sc_busy, 'stalls': sc_stalls, 'ctrl-c': sc_ctrl_c, 'kill-9': sc_kill9,
              'schema': sc_schema, 'sid': sc_sid, 'verify': sc_verify, 'estimate': sc_estimate}
 
 
