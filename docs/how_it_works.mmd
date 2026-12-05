@@ -1,47 +1,30 @@
 flowchart TB
-  subgraph PC["Your computer: Edge or Chrome"]
-    direction TB
-    form["Large Export dashboard<br/>search, time range, slice size,<br/>format, split size"]
-    subgraph worker["Background worker (the export engine)"]
-      direction TB
-      plan["1. Resolve the time range<br/>and cut it into time slices"]
-      dispatch["2. Start one search job per slice<br/>(a few in parallel)"]
-      page["3. Download each job's results<br/>in pages, in order"]
-      write["4. Format rows (CSV / JSON Lines / raw),<br/>gzip, SHA-256, split by size"]
-      done["5. Delete the job,<br/>move to the next slice"]
-      plan --> dispatch --> page --> write --> done
-      done -- "more slices" --> dispatch
-    end
-    cp[("Resume checkpoint<br/>browser storage")]
-    form -- "Start / Resume" --> plan
-    write -. "after every file" .-> cp
-    cp -. "Pause, crash or reload:<br/>Resume continues here" .-> dispatch
+  subgraph SC["Splunk Cloud"]
+    web["Splunk Web<br/>(your signed-in session)<br/>Search REST API"]
+    idx[("Indexes")]
+    web --- idx
   end
 
-  subgraph SC["Splunk Cloud"]
-    direction TB
-    web["Splunk Web<br/>(your signed-in session)"]
-    rest["Search REST API<br/>search/jobs"]
-    idx[("Indexes")]
-    web --> rest --> idx
+  subgraph PC["Your computer: Edge or Chrome (export engine in a background worker)"]
+    form["Large Export dashboard<br/>search, time range, slice size,<br/>format, split size"]
+    s1["1. Resolve the time range,<br/>cut it into time slices"]
+    s2["2. Start one search job<br/>per slice (a few in parallel)"]
+    s3["3. Download the job's<br/>results in pages, in order"]
+    s4["4. Format rows (CSV / JSON Lines / raw),<br/>gzip, SHA-256, split by size"]
+    s5["5. Delete the job"]
+    cp[("Resume checkpoint<br/>in browser storage")]
+    form -- "Start" --> s1 --> s2 --> s3 --> s4 --> s5
+    s5 -. "next slice" .-> s2
+    s4 -. "saved after every file" .-> cp
+    cp -. "Resume after pause,<br/>crash or reload" .-> s2
   end
 
   subgraph OUT["Folder you chose"]
-    direction TB
     parts["prefix_part00001.csv.gz<br/>prefix_part00002.csv.gz ..."]
-    man["prefix_manifest.json<br/>rows, sizes, SHA-256 of every file"]
-    ps["prefix_verify.ps1<br/>checks files and hashes"]
-    logf["prefix_log_date_time.txt"]
+    fin["prefix_manifest.json (rows, sizes, SHA-256)<br/>prefix_verify.ps1 (checks files and hashes)<br/>prefix_log_date_time.txt"]
   end
 
-  dispatch -- "create job (as you,<br/>with your permissions)" --> web
-  page -- "get results page" --> web
-  web -- "rows as JSON" --> page
-  write -- "written straight to disk" --> parts
-  done -- "when all slices are done" --> man
-  man --> ps
-  man --> logf
-
-  retry["If Splunk or the network misbehaves:<br/>wait and retry, re-run failed or lost jobs,<br/>split a slice that hits the result limit"]
-  page -.- retry
-  dispatch -.- retry
+  web <-- "create job, as you,<br/>with your permissions" --> s2
+  web <-- "results pages (JSON)" --> s3
+  s4 -- "written straight to disk" --> parts
+  s5 -- "when all slices are done" --> fin
