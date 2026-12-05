@@ -221,7 +221,7 @@ try {
     })(),
     heapFirstHalfMaxMB: Math.round(Math.max(...heaps.slice(0, heaps.length >> 1))),
     heapSecondHalfMaxMB: Math.round(Math.max(...heaps.slice(heaps.length >> 1))),
-    verify: { found: check.rows, missing: check.missing, duplicates: check.dups, unparseable: check.bad, continuationLines: FORMAT === 'csv' ? check.bad : undefined, manifestRows: check.manifestRows }
+    verify: { found: check.rows, missing: check.missing, duplicates: check.dups, continuationLines: FORMAT === 'csv' ? check.bad : undefined, unexpectedLines: check.bad - (FORMAT === 'csv' ? check.rows : 0), manifestRows: check.manifestRows }
   };
   // CSV rows span two lines (the multivalue field holds a newline), so a line-based
   // reader sees exactly one continuation line per row.
