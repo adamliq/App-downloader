@@ -271,3 +271,29 @@ file and checks its SHA-256 against the manifest and every row for loss or dupli
 | `resume-after-restart` | 5 pauses, the sink rebuilt from the SAS URL each time, 12% storage faults | 10,800 of 10,800 rows |
 
 In every run no resume file or write-test file was left in the container. Real Azure has not been used.
+
+## 10 days × 20 million events per day (app 1.10.1, CLI 2.4.0)
+
+200,448,000 events (10 days at 232 events/s, about 440 bytes a row with 96 noise fields), CSV with gzip,
+15-minute slices (960 jobs), 1 GB files, against the forking mock. The browser run pauses halfway and resumes.
+
+```bash
+DENSITY=232 PAD=250 NOISE=96 SLICE=15m JOB_CAP=300000 PAUSE_AT=0.5 SPLIT=1GB \
+  node tests/stress/volume_browser.mjs 200448000 csv 1
+DAYS=10 DENSITY=232 PAD=250 NOISE=96 PARALLEL=4 python3 tests/stress/stress_cli.py scale
+```
+
+| | App 1.10.0 | **App 1.10.1** | CLI 2.4.0, 4 workers |
+|---|---|---|---|
+| Time | 44.2 min | **35.3 min** | 13.9 min |
+| Throughput | 75,600 rows/s | **94,700 rows/s** | 241,000 rows/s |
+| Rows | 200,448,000 exact: 0 missing, 0 duplicated | same | same |
+| Size | 88.6 GB → 5,022 MB, 90 files | same | 5,246 MB, 960 files (one per slice) |
+| Memory | worker live heap 34 → 31 MB, renderer RSS ≤ 474 MB | worker live heap 40 → 35 MB, renderer RSS ≤ 443 MB | n/a |
+| Verify | app Verify 29.6 s | app Verify 30.2 s | `verify` 4 s; row check 323 s |
+
+What changed between 1.10.0 and 1.10.1 (see FIXES.md 8.1–8.3): a CPU profile of the worker showed it idle
+52% of the time, waiting between slices and on each 4 MB write. The next slice's first pages are now requested
+while the current slice finishes, and one block can be written while the next is encoded. In the 10M-row
+profile run the worker is now idle 42% of the time: the rest of the gap to the CLI is the single browser
+thread doing JSON parsing, CSV, gzip and SHA-256, against four CLI processes.
