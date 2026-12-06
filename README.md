@@ -19,7 +19,7 @@ See [docs/RESEARCH.md](docs/RESEARCH.md) for the problem analysis and the other 
 
 ### Install
 ```bash
-./tools/package_app.sh          # -> dist/large_export-1.10.0.spl (a built copy is committed in dist/)
+./tools/package_app.sh          # -> dist/large_export-1.10.2.spl (a built copy is committed in dist/)
 ```
 - **Splunk Cloud**: Apps → Manage Apps → *Upload App* (private app). It goes through automated vetting. The app has no Python, no REST handlers, no inputs and no outbound connections, only a Simple XML dashboard with a JS/CSS file.
 - **Splunk Enterprise**: Apps → Install app from file, or untar into `$SPLUNK_HOME/etc/apps/`.
@@ -165,7 +165,7 @@ The package passes Splunk AppInspect 4.4.0 with no errors, failures or warnings,
 
 ```bash
 pip install splunk-appinspect
-splunk-appinspect inspect dist/large_export-1.10.0.spl --mode precert --included-tags cloud --included-tags private_app
+splunk-appinspect inspect dist/large_export-1.10.2.spl --mode precert --included-tags cloud --included-tags private_app
 ```
 
 This is the same static check Splunk Cloud runs when you upload a private app. It is not a substitute for installing it on your stack.
