@@ -34,7 +34,7 @@
 })(typeof self !== 'undefined' ? self : this, function () {
   'use strict';
 
-  var VERSION = '1.10.1';
+  var VERSION = '1.10.2';
   var CHECKPOINT_VERSION = 2;
   var CHECKPOINT_KEY = 'large_export:checkpoint:v2';
   var INTERNAL_KEEP = { _time: true, _raw: true };
@@ -1203,7 +1203,7 @@
   // Export engine
   // ------------------------------------------------------------------
 
-  var PAGE_MEMORY_FACTOR = 6;
+  var PAGE_MEMORY_FACTOR = 4;
 
   function newExportId() {
     var chars = 'abcdefghijklmnopqrstuvwxyz0123456789';
@@ -1345,7 +1345,7 @@
     minSliceSec: 60,
     parallel: 2,
     pageSize: 50000,
-    pageParallel: 3,
+    pageParallel: 4,
     pageMemoryMB: 400,
     maxCount: 5000000,
     format: 'csv',
@@ -1858,7 +1858,7 @@
         }
         var complete = true;
         var offset = skip;
-        var recoveries = 0;
+        var recoveries = 0, recoveriesTotal = 0;
         cursor = { offset: offset, sid: res.sid };
         // Result pages are requested ahead (up to pageParallel in flight) and
         // consumed in order. The step between requests is the size of the
@@ -1888,8 +1888,10 @@
             pages.clear();
             // The job disappeared (TTL expiry, deleted by an admin, search head
             // restart). Re-run the slice and carry on from the same row.
-            if (e.status !== 404 || !res.owned || recoveries >= 3) throw e;
+            // Gives up after 3 times in a row without a row saved in between, or 20 in all.
+            if (e.status !== 404 || !res.owned || recoveries >= 3 || recoveriesTotal >= 20) throw e;
             recoveries++;
+            recoveriesTotal++;
             warnSlice(s, label + ': the search job disappeared at row ' + offset.toLocaleString() + ' (' + e.message + '); re-running the slice and skipping the rows already written. This is exact only if the search returns rows in a stable order.');
             res = await dispatchSlice(s);
             var newTotal = parseInt(res.job.resultCount, 10) || 0;
@@ -1914,6 +1916,7 @@
           inAddPage = true;
           await pm.addPage(page.fields, page.rows, function (r) { return { offset: base + r, sid: sid }; });
           inAddPage = false;
+          recoveries = 0;
           // A page waiting in memory costs several times its output size (JSON
           // text plus parsed values), so wide rows get fewer requests in flight.
           var fit = Math.max(1, Math.floor(cfg2.pageMemoryMB * 1048576 / (PAGE_MEMORY_FACTOR * Math.max(1, pm.lastPageBytes))));
@@ -2724,7 +2727,7 @@
     '      <label>Split every N MB/GB<input name="maxBytes" value="1GB"></label>',
     '      <label>Split every N rows<input name="maxRows" value="0"></label>',
     '      <label>Rows per request<input name="pageSize" type="number" min="1" value="50000"></label>',
-    '      <label>Requests in flight<input name="pageParallel" type="number" min="1" max="6" value="3"></label>',
+    '      <label>Requests in flight<input name="pageParallel" type="number" min="1" max="6" value="4"></label>',
     '      <label>File name prefix<input name="prefix" value=""></label>',
     '      <label title="Cap on the requests sent to Splunk per second, to be gentle on a busy search head. 0 = no cap.">Max requests per second<input name="maxRequestsPerSec" type="number" min="0" step="0.5" value="0"></label>',
     '      <label title="How the _time column is written.">_time format<select name="timeFormat"><option value="iso">Date and time (as Splunk returns it)</option><option value="epoch">Epoch seconds</option></select></label>',
@@ -2877,7 +2880,7 @@
         maxBytes: parseSize(field('maxBytes').value),
         maxRows: parseInt(field('maxRows').value, 10) || 0,
         pageSize: parseInt(field('pageSize').value, 10) || 50000,
-        pageParallel: parseInt(field('pageParallel').value, 10) || 3,
+        pageParallel: parseInt(field('pageParallel').value, 10) || 4,
         prefix: field('prefix').value.trim() || undefined,
         fieldList: field('fieldList').value.split(',').map(function (s) { return s.trim(); }).filter(Boolean),
         hash: field('hash').checked,

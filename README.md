@@ -98,7 +98,7 @@ The steps are explained in [docs/HOW_IT_WORKS.md](docs/HOW_IT_WORKS.md).
 ### What it does for you
 - **Automatic slice sizing (optional).** One counting search over the whole range, then slices of about the target number of rows each. Busy periods get short slices and quiet ones long slices, and periods too dense to export are reported before the export starts.
 - **Adaptive slicing.** If a slice's job is truncated (hit `max_count` or the disk quota and got auto-finalized), it's split in half and re-run, down to 1-minute slices.
-- **Parallelism.** Up to *N* slice jobs are dispatched ahead while the current one downloads, and up to 3 result pages of the current job are requested at once. Files are still written in time order.
+- **Parallelism.** Up to *N* slice jobs are dispatched ahead while the current one downloads, and up to 4 result pages of the current job are requested at once. Files are still written in time order.
 - **Retries** with exponential backoff on 5xx and 429. A lost connection (Wi-Fi or VPN drop, the computer slept) is waited out for up to 10 minutes, and for as long as the browser reports it is offline, then the export carries on by itself.
 - **Session expiry.** If the Splunk login ends mid-export, the export stops with a message to sign in again and click Resume.
 - **Progress you can see from another tab.** The tab title shows the percentage and the outcome, the status line shows the time left, and a desktop notification (optional) appears when the export finishes or stops in the background.

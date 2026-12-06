@@ -335,7 +335,7 @@ test('wide rows reduce the number of result pages in flight; progress carries an
   const seen = [];
   const m = await LX.runExport({
     api: a, sinkFactory: LX.memorySinkFactory(), log: (l, msg) => logs.push(msg), onProgress: (p) => seen.push(p),
-    config: { search: 'x', earliest: '1', latest: '2', sliceSec: 0, gzip: false, pageSize: 100, pageParallel: 4, pageMemoryMB: 2, prefix: 'wide' }
+    config: { search: 'x', earliest: '1', latest: '2', sliceSec: 0, gzip: false, pageSize: 100, pageParallel: 4, pageMemoryMB: 1, prefix: 'wide' }
   });
   assert.equal(m.rows, 600);
   assert.equal(a.st.maxInFlight, 1);

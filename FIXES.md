@@ -97,10 +97,17 @@ Found with a 200,448,000-row export (10 days at 20M/day, about 440 bytes a row, 
 | 8.5 | Test harness: the field-sample unit test checked for leftover jobs before the (deliberately unawaited) delete request landed, failing about 1 run in 5. | It waits up to 2 s for the delete. | 8 runs in a row |
 | 8.4 | Test harness: the Azure `resume-after-restart` scenario sometimes drew no storage faults at a 12% fault rate, so its own "a fault was injected" check failed although every row arrived. | Fault rate raised to 20%. | 3 runs in a row and seeds 1–5 |
 
+## Version 1.10.2 (app): second stress round
+
+| # | Found | Fix | Test |
+|---|---|---|---|
+| 9.1 | A slice stopped the export after its search job vanished 3 times, even when rows had been saved between the vanishings. Engine stress seed 9 hit this (jobs gone at rows 200, 600, 600 and again). The same happened on 1.10.0. | Only vanishings in a row with no row saved in between count towards the 3; at most 20 re-runs per slice. | stress `vanishing-jobs` seed 9 (failed before) and seeds 31–38 |
+| 9.2 | The memory estimate for result pages in flight was 6 times their output size; measured, a page costs about 2.5 times. So 50,000-row pages of 440-byte rows were held to 3 in flight whatever the setting. | The estimate is 4 times, and "Requests in flight" defaults to 4. | 10M-row browser run: 92,800 → 105,000 rows/s, worker heap peak 154 → 217–273 MB. Six in flight was no faster and peaked at 349 MB. |
+
 ## Known limits, not fixed
 
 - With checksums on, the checkpoint outgrows browser storage (about 5 million characters) at about 63,000 files. From 1.9.0 the resume file in the export folder still allows a resume (folder mode only); it is rewritten at most every 30 seconds, so up to 30 seconds of files are redone.
 - A single event over about 500 MB cannot be exported through a browser.
 - The Azure upload is tested only against the mock blob store. Real Azure, its CORS rules, and a content security policy on a Splunk Cloud site that may block the storage host, are untested.
 - A scheduled start needs the tab open and the computer awake at that time.
-- Five failed or vanished jobs in a row for the same slice stop the export; Resume continues from the last saved file.
+- A slice stops the export when its job fails 5 times in a row, or vanishes 3 times in a row with no row saved in between; Resume continues from the last saved file.
