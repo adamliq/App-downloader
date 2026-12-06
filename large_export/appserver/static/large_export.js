@@ -34,7 +34,7 @@
 })(typeof self !== 'undefined' ? self : this, function () {
   'use strict';
 
-  var VERSION = '1.10.0';
+  var VERSION = '1.10.2';
   var CHECKPOINT_VERSION = 2;
   var CHECKPOINT_KEY = 'large_export:checkpoint:v2';
   var INTERNAL_KEEP = { _time: true, _raw: true };
@@ -221,8 +221,19 @@
   }
 
   /** UTF-8 length of a string without encoding it when it is plain ASCII. */
-  function utf8Length(str, encoder) {
-    return NON_ASCII.test(str) ? encoder.encode(str).length : str.length;
+  // UTF-8 size of a string, counted without encoding it (the text is encoded
+  // once, a block at a time, when it is written).
+  function utf8Length(str) {
+    if (!NON_ASCII.test(str)) return str.length;
+    var n = 0;
+    for (var i = 0; i < str.length; i++) {
+      var ch = str.charCodeAt(i);
+      if (ch < 0x80) n += 1;
+      else if (ch < 0x800) n += 2;
+      else if (ch >= 0xd800 && ch <= 0xdbff && i + 1 < str.length && (str.charCodeAt(i + 1) & 0xfc00) === 0xdc00) { n += 4; i++; }
+      else n += 3;
+    }
+    return n;
   }
 
   function formatDuration(sec) {
@@ -428,6 +439,7 @@
     var writer = cs.writable.getWriter();
     var reader = cs.readable.getReader();
     var pumpError = null;
+    var last = null;
     var pump = (async function () {
       try {
         for (;;) {
@@ -443,13 +455,19 @@
     })();
     pump.catch(function () {});
     return {
+      // Waits only until the compressor can take more (back-pressure), not until
+      // this chunk is compressed and on disk: the caller can prepare the next one.
       write: async function (u8) {
         if (pumpError) throw pumpError;
         await writer.ready;
-        await writer.write(u8);
+        var w = writer.write(u8);
+        w.catch(function () {});
+        last = w;
+        if (pumpError) throw pumpError;
       },
       close: async function () {
         if (pumpError) throw pumpError;
+        await last;
         await writer.close();
         await pump;
         return inner.close();
@@ -698,7 +716,7 @@
     if (this.bom) this._push('\uFEFF', 3);
     if (this.delimited && header) {
       var line = this.format === 'tsv' ? header.map(tsvCell).join('\t') + '\n' : csvLine(header);
-      this._push(line, utf8Length(line, this.encoder));
+      this._push(line, utf8Length(line));
     }
   };
 
@@ -717,7 +735,15 @@
     var merged = this.encoder.encode(c.buf.join(''));
     c.buf = [];
     c.bufBytes = 0;
-    await withTimeout(Promise.resolve(c.sink.write(merged)), this.ioTimeout, 'Writing to ' + c.name);
+    // One write may still be under way while the next block is prepared, so
+    // encoding overlaps with compression and the disk. Writes are issued in
+    // order (and hashed as they are issued); a failure surfaces at the next
+    // flush or at close.
+    var prev = c.pending;
+    var w = withTimeout(Promise.resolve(c.sink.write(merged)), this.ioTimeout, 'Writing to ' + c.name);
+    w.catch(function () {});
+    c.pending = w;
+    if (prev) await prev;
   };
 
   /** Close (commit) the current part. `position` is where the next unwritten row is. */
@@ -725,6 +751,7 @@
     var c = this.current;
     if (!c) return null;
     await this._flush();
+    if (c.pending) await c.pending;
     var closed = await withTimeout(Promise.resolve(c.sink.close()), this.ioTimeout, 'Saving ' + c.name);
     this.current = null;
     this.uncommittedRows = 0;
@@ -792,7 +819,6 @@
     if (rawAt === -1) throw new Error('The "raw events" format needs the _raw field, but these results do not have it. Remove commands that drop _raw (fields, table, stats ...) or pick another format.');
     var n = map.length;
     var keys = isCsv ? null : cols.map(function (c) { return JSON.stringify(c) + ':'; });
-    var encoder = this.encoder;
     var cells = new Array(n);
     var pageBytes = 0;
 
@@ -819,17 +845,17 @@
         }
         line = '{' + line + '}\n';
       }
-      var bytes = NON_ASCII.test(line) ? encoder.encode(line) : line;
+      var lineBytes = utf8Length(line);
       var c = this.current;
-      if (c && c.rows > 0 && ((this.maxRows && c.rows >= this.maxRows) || (this.maxBytes && c.bytes + bytes.length > this.maxBytes))) {
+      if (c && c.rows > 0 && ((this.maxRows && c.rows >= this.maxRows) || (this.maxBytes && c.bytes + lineBytes > this.maxBytes))) {
         await this.close(posAt(r));
         c = null;
       }
       if (!this.current) await this._open(this.delimited ? cols.slice() : null);
       c = this.current;
       if (!c.first) c.first = posAt(r);
-      this._push(line, bytes.length);
-      pageBytes += bytes.length;
+      this._push(line, lineBytes);
+      pageBytes += lineBytes;
       c.rows++;
       this.uncommittedRows++;
       if (c.bufBytes >= 4 * 1024 * 1024) await this._flush();
@@ -1177,7 +1203,7 @@
   // Export engine
   // ------------------------------------------------------------------
 
-  var PAGE_MEMORY_FACTOR = 6;
+  var PAGE_MEMORY_FACTOR = 4;
 
   function newExportId() {
     var chars = 'abcdefghijklmnopqrstuvwxyz0123456789';
@@ -1319,7 +1345,7 @@
     minSliceSec: 60,
     parallel: 2,
     pageSize: 50000,
-    pageParallel: 3,
+    pageParallel: 4,
     pageMemoryMB: 400,
     maxCount: 5000000,
     format: 'csv',
@@ -1728,9 +1754,10 @@
     function launch(slice, reuseSid) {
       if (inflight.has(slice)) return;
       var p = acquire(slice, reuseSid);
-      p.catch(function () {});
+      p.then(function (r) { settled.set(slice, r); }, function () {});
       inflight.set(slice, p);
     }
+    var settled = new Map();   // slice -> its finished job, once known (for fetching its first pages early)
 
     var pages = new Map(); // offset -> promise of a results page of the current job
     var narrowed = false;
@@ -1740,11 +1767,33 @@
     // therefore never produce a page too big for the browser to read.
     var pageRows = Math.min(cfg2.pageSize, PROBE_ROWS);
     var pageRowsLogged = false;
+    // The page length the server returns for a request of pageRows, once seen
+    // (0 = not known yet). It lets the first pages of a slice be requested together.
+    var fullLen = 0;
+    // Results pages of the next slice's job, requested while the current slice
+    // finishes, so the downloads do not stall at every slice boundary.
+    var nextPages = { sid: null, pages: new Map(), next: 0 };
+    // Requests in flight; lowered for wide rows to keep memory down. Kept for the whole run.
+    var aheadLimit = cfg2.pageParallel;
     function requestPage(sid, offset) {
       var count = pageRows;
       var p = retry(function () { return api.fetchPage(sid, offset, count, cfg2.fieldList, signal); }, rOpts);
       p.catch(function () {});
       return p;
+    }
+    /** Request the first pages of `slice`'s job with the slots the current slice leaves free. */
+    function prefetchNext(slice) {
+      var r = slice && settled.get(slice);
+      if (!r || !r.sid || !fullLen) return;
+      var n = parseInt(r.job.resultCount, 10) || 0;
+      var fin = r.job.isFinalized === true || r.job.isFinalized === 1 || r.job.isFinalized === '1';
+      // A truncated job is split and re-run, so its pages would be wasted.
+      if (!slice.existingSid && (fin || (cfg2.maxCount > 0 && n >= cfg2.maxCount))) return;
+      if (nextPages.sid !== r.sid) nextPages = { sid: r.sid, pages: new Map(), next: 0 };
+      while (nextPages.next < n && pages.size + nextPages.pages.size < aheadLimit) {
+        nextPages.pages.set(nextPages.next, requestPage(r.sid, nextPages.next));
+        nextPages.next += fullLen;
+      }
     }
 
     /** One log file per run (a resumed export adds another), so nothing is overwritten. */
@@ -1776,7 +1825,7 @@
         var s = win[0];
         emitProgress({ phase: 'searching' });
         var res;
-        try { res = await inflight.get(s); } finally { inflight.delete(s); }
+        try { res = await inflight.get(s); } finally { inflight.delete(s); settled.delete(s); }
         checkAbort();
 
         var job = res.job;
@@ -1809,22 +1858,27 @@
         }
         var complete = true;
         var offset = skip;
-        var recoveries = 0;
+        var recoveries = 0, recoveriesTotal = 0;
         cursor = { offset: offset, sid: res.sid };
         // Result pages are requested ahead (up to pageParallel in flight) and
         // consumed in order. The step between requests is the size of the
         // pages actually received, since the server may cap `count`.
-        var pageLen = 0;
-        var aheadMax = cfg2.pageParallel;
+        var pageLen = fullLen;
         pages.clear();
+        if (nextPages.sid === res.sid) nextPages.pages.forEach(function (v, k) { pages.set(k, v); });
+        nextPages = { sid: null, pages: new Map(), next: 0 };
         while (offset < total) {
           checkAbort();
           if (!pages.has(offset)) { pages.clear(); pages.set(offset, requestPage(res.sid, offset)); }
-          for (var a = 1; pageLen && a < aheadMax; a++) {
+          var lastAhead = offset;
+          for (var a = 1; pageLen && a < aheadLimit; a++) {
             var ahead = offset + a * pageLen;
             if (ahead >= total) break;
+            lastAhead = ahead;
             if (!pages.has(ahead)) pages.set(ahead, requestPage(res.sid, ahead));
           }
+          // The rest of this slice is requested: spare slots go to the next slice's job.
+          if (pageLen && lastAhead + pageLen >= total) prefetchNext(win[1]);
           var page;
           try {
             var pending = pages.get(offset);
@@ -1834,8 +1888,10 @@
             pages.clear();
             // The job disappeared (TTL expiry, deleted by an admin, search head
             // restart). Re-run the slice and carry on from the same row.
-            if (e.status !== 404 || !res.owned || recoveries >= 3) throw e;
+            // Gives up after 3 times in a row without a row saved in between, or 20 in all.
+            if (e.status !== 404 || !res.owned || recoveries >= 3 || recoveriesTotal >= 20) throw e;
             recoveries++;
+            recoveriesTotal++;
             warnSlice(s, label + ': the search job disappeared at row ' + offset.toLocaleString() + ' (' + e.message + '); re-running the slice and skipping the rows already written. This is exact only if the search returns rows in a stable order.');
             res = await dispatchSlice(s);
             var newTotal = parseInt(res.job.resultCount, 10) || 0;
@@ -1854,16 +1910,18 @@
             break;
           }
           if (page.rows.length !== pageLen) { pageLen = page.rows.length; pages.clear(); }
+          else if (offset + page.rows.length < total) fullLen = pageLen;   // a full page, as expected
           var base = offset;
           var sid = res.sid;
           inAddPage = true;
           await pm.addPage(page.fields, page.rows, function (r) { return { offset: base + r, sid: sid }; });
           inAddPage = false;
+          recoveries = 0;
           // A page waiting in memory costs several times its output size (JSON
           // text plus parsed values), so wide rows get fewer requests in flight.
           var fit = Math.max(1, Math.floor(cfg2.pageMemoryMB * 1048576 / (PAGE_MEMORY_FACTOR * Math.max(1, pm.lastPageBytes))));
-          if (fit < aheadMax) {
-            aheadMax = fit;
+          if (fit < aheadLimit) {
+            aheadLimit = fit;
             if (!narrowed) log('info', 'Rows are large (' + formatBytes(pm.lastPageBytes / page.rows.length) + ' each), so result pages in flight are limited to ' + fit + ' to keep memory down.');
             narrowed = true;
           }
@@ -1877,7 +1935,9 @@
             }
             pageRows = want;
             pageLen = 0;     // the next page tells the real length again
+            fullLen = 0;
             pages.clear();
+            nextPages = { sid: null, pages: new Map(), next: 0 };
           }
           offset += page.rows.length;
           rowsThisRun += page.rows.length;
@@ -2667,7 +2727,7 @@
     '      <label>Split every N MB/GB<input name="maxBytes" value="1GB"></label>',
     '      <label>Split every N rows<input name="maxRows" value="0"></label>',
     '      <label>Rows per request<input name="pageSize" type="number" min="1" value="50000"></label>',
-    '      <label>Requests in flight<input name="pageParallel" type="number" min="1" max="6" value="3"></label>',
+    '      <label>Requests in flight<input name="pageParallel" type="number" min="1" max="6" value="4"></label>',
     '      <label>File name prefix<input name="prefix" value=""></label>',
     '      <label title="Cap on the requests sent to Splunk per second, to be gentle on a busy search head. 0 = no cap.">Max requests per second<input name="maxRequestsPerSec" type="number" min="0" step="0.5" value="0"></label>',
     '      <label title="How the _time column is written.">_time format<select name="timeFormat"><option value="iso">Date and time (as Splunk returns it)</option><option value="epoch">Epoch seconds</option></select></label>',
@@ -2820,7 +2880,7 @@
         maxBytes: parseSize(field('maxBytes').value),
         maxRows: parseInt(field('maxRows').value, 10) || 0,
         pageSize: parseInt(field('pageSize').value, 10) || 50000,
-        pageParallel: parseInt(field('pageParallel').value, 10) || 3,
+        pageParallel: parseInt(field('pageParallel').value, 10) || 4,
         prefix: field('prefix').value.trim() || undefined,
         fieldList: field('fieldList').value.split(',').map(function (s) { return s.trim(); }).filter(Boolean),
         hash: field('hash').checked,

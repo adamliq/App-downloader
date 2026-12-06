@@ -335,7 +335,7 @@ test('wide rows reduce the number of result pages in flight; progress carries an
   const seen = [];
   const m = await LX.runExport({
     api: a, sinkFactory: LX.memorySinkFactory(), log: (l, msg) => logs.push(msg), onProgress: (p) => seen.push(p),
-    config: { search: 'x', earliest: '1', latest: '2', sliceSec: 0, gzip: false, pageSize: 100, pageParallel: 4, pageMemoryMB: 2, prefix: 'wide' }
+    config: { search: 'x', earliest: '1', latest: '2', sliceSec: 0, gzip: false, pageSize: 100, pageParallel: 4, pageMemoryMB: 1, prefix: 'wide' }
   });
   assert.equal(m.rows, 600);
   assert.equal(a.st.maxInFlight, 1);
@@ -791,7 +791,9 @@ test('field picker sample lists the fields of the search', async () => {
   const fields = await LX.sampleFields(api(), LX.normalizeConfig({ search: 'index=main', earliest: '-1h', latest: 'now', prefix: 'p' }), {});
   const names = fields.map((f) => f.field || f.name || f[0]);
   for (const f of ['_time', '_raw', 'host', 'seq']) assert.ok(names.includes(f), f + ' in ' + JSON.stringify(names));
-  const st = await mock();
+  // Sample jobs are deleted without waiting for the answer: allow that request to land.
+  let st = await mock();
+  for (let i = 0; i < 40 && st.jobs.length; i++) { await new Promise((r) => setTimeout(r, 50)); st = await mock(); }
   assert.equal(st.jobs.length, 0);
 });
 

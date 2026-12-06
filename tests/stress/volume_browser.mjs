@@ -78,13 +78,13 @@ try {
     if (w) { waiting.delete(m.id); w(m.result || null); }
   });
   await cdp.send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: false });
-  const workerSend = (method) => new Promise((resolve) => {
+  const workerSend = (method, params) => new Promise((resolve) => {
     const sessionId = [...workerSessions].at(-1);
     if (!sessionId) return resolve(null);
     const id = ++msgId;
     waiting.set(id, resolve);
-    cdp.send('Target.sendMessageToTarget', { sessionId, message: JSON.stringify({ id, method, params: {} }) }).catch(() => resolve(null));
-    setTimeout(() => { waiting.delete(id); resolve(null); }, 5000);
+    cdp.send('Target.sendMessageToTarget', { sessionId, message: JSON.stringify({ id, method, params: params || {} }) }).catch(() => resolve(null));
+    setTimeout(() => { waiting.delete(id); resolve(null); }, 30000);
   });
   const workerHeap = async () => ((await workerSend('Runtime.getHeapUsage')) || {}).usedSize / 1048576 || 0;
   await page.goto(origin.replace('127.0.0.1', 'localhost') + '/en-US/app/large_export/large_export');
@@ -102,6 +102,7 @@ try {
   await page.click('.lx-start-folder');
   let done = false;
   let paused = null;
+  let profiling = null;
   while (!done) {
     await new Promise((r) => setTimeout(r, 2000));
     if (crashed) throw new Error('renderer crashed after ' + ((Date.now() - t0) / 1000).toFixed(0) + 's; last status: ' + (samples.at(-1) || {}).status);
@@ -118,6 +119,17 @@ try {
     const workerLiveMB = await workerHeap();
     samples.push({ t: (Date.now() - t0) / 1000, heapMB: heapPre, liveHeapMB: heap, workerHeapMB, workerLiveMB, rssMB: rendererRssMB(), status });
     process.stderr.write(`\r${samples.at(-1).t.toFixed(0)}s heap=${heap.toFixed(0)}MB worker=${workerLiveMB.toFixed(0)}MB rss=${samples.at(-1).rssMB.toFixed(0)}MB  ${status}        `);
+    // PROFILE=file.cpuprofile: a CPU profile of the export worker from 20 s to 50 s into the run.
+    if (process.env.PROFILE && !profiling && samples.at(-1).t > 20) {
+      profiling = 'on';
+      await workerSend('Profiler.enable');
+      await workerSend('Profiler.setSamplingInterval', { interval: 200 });
+      await workerSend('Profiler.start');
+    } else if (profiling === 'on' && samples.at(-1).t > 50) {
+      profiling = 'done';
+      const r = await workerSend('Profiler.stop');
+      if (r && r.profile) fs.writeFileSync(process.env.PROFILE, JSON.stringify(r.profile));
+    }
     if (/Done:/.test(log)) done = true;
     if (/ERROR|error/.test(log) && !done) throw new Error('export error: ' + log.split('\n').slice(-5).join(' | '));
     if (Date.now() - t0 > 150 * 60 * 1000) throw new Error('timeout');
@@ -221,7 +233,7 @@ try {
     })(),
     heapFirstHalfMaxMB: Math.round(Math.max(...heaps.slice(0, heaps.length >> 1))),
     heapSecondHalfMaxMB: Math.round(Math.max(...heaps.slice(heaps.length >> 1))),
-    verify: { found: check.rows, missing: check.missing, duplicates: check.dups, unparseable: check.bad, continuationLines: FORMAT === 'csv' ? check.bad : undefined, manifestRows: check.manifestRows }
+    verify: { found: check.rows, missing: check.missing, duplicates: check.dups, continuationLines: FORMAT === 'csv' ? check.bad : undefined, unexpectedLines: check.bad - (FORMAT === 'csv' ? check.rows : 0), manifestRows: check.manifestRows }
   };
   // CSV rows span two lines (the multivalue field holds a newline), so a line-based
   // reader sees exactly one continuation line per row.

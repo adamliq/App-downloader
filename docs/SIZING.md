@@ -36,7 +36,7 @@ If you don't need `_raw`, end the search with `| fields _time host source <the f
 | gzip | on | 5–10× smaller files |
 | Split every | `1GB` | About 30–110 files for this volume; each opens comfortably in most tools |
 | Rows per request | `50000` | Splunk's default `maxresultrows`; larger values are silently capped |
-| Requests in flight | `3` (default) | Result pages of a job downloaded at once. Each one is held in memory until written, so lower it to 1–2 for very wide events (several KB per row). |
+| Requests in flight | `4` (default) | Result pages of a job downloaded at once. Each one is held in memory until written, so lower it to 1–2 for very wide events (several KB per row). |
 | Browser | **Edge or Chrome**, "Choose folder & start" | Streams to disk with flat memory. The download-per-file fallback holds each file in memory, so don't use it at this volume. In Edge, add the Splunk site to *Never put these sites to sleep* for a run of several hours. |
 
 That's 480 search jobs (5 days × 96 slices), each paged in about 5 requests of 50,000 rows (up to 3 at a time), so roughly 2,400 result requests in total.

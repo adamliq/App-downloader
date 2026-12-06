@@ -43,6 +43,12 @@ Output: `prefix_part00001.csv.gz`, `prefix_part00002.csv.gz`, … plus `prefix_m
 
 **Time range.** Earliest and Latest take Splunk relative times (`-7d@d`, `@d`, `now`), or pick a date and time with the pickers under each box. "Time zone for picked times" sets the zone of the pickers: this computer's zone (the default), UTC, or any named zone. The form shows what Earliest and Latest are in UTC. Picked times are sent to Splunk as exact epoch times, so the user's Splunk time-zone preference does not shift them. Changing the zone keeps the picked clock time.
 
+**PowerShell version.** `tools/Splunk-LargeExport.ps1` runs from PowerShell ISE (select all, Run Selection) with nothing to install; see [docs/POWERSHELL.md](docs/POWERSHELL.md). It has not been run yet.
+
+**New in 1.10.2.** Four result pages are downloaded at once by default (was three); a job that vanishes mid-download is re-run as long as rows are saved in between. The 200M-row test now takes 32 min.
+
+**New in 1.10.1.** About 25% faster in the browser: a 10-day export of 20 million events a day (200M rows, 88.6 GB) took 35 min instead of 44, every row checked. See [docs/STRESS_TEST.md](docs/STRESS_TEST.md).
+
 **New in 1.10.0.**
 
 | Feature | What it does |
@@ -96,7 +102,7 @@ The steps are explained in [docs/HOW_IT_WORKS.md](docs/HOW_IT_WORKS.md).
 ### What it does for you
 - **Automatic slice sizing (optional).** One counting search over the whole range, then slices of about the target number of rows each. Busy periods get short slices and quiet ones long slices, and periods too dense to export are reported before the export starts.
 - **Adaptive slicing.** If a slice's job is truncated (hit `max_count` or the disk quota and got auto-finalized), it's split in half and re-run, down to 1-minute slices.
-- **Parallelism.** Up to *N* slice jobs are dispatched ahead while the current one downloads, and up to 3 result pages of the current job are requested at once. Files are still written in time order.
+- **Parallelism.** Up to *N* slice jobs are dispatched ahead while the current one downloads, and up to 4 result pages of the current job are requested at once. Files are still written in time order.
 - **Retries** with exponential backoff on 5xx and 429. A lost connection (Wi-Fi or VPN drop, the computer slept) is waited out for up to 10 minutes, and for as long as the browser reports it is offline, then the export carries on by itself.
 - **Session expiry.** If the Splunk login ends mid-export, the export stops with a message to sign in again and click Resume.
 - **Progress you can see from another tab.** The tab title shows the percentage and the outcome, the status line shows the time left, and a desktop notification (optional) appears when the export finishes or stops in the background.

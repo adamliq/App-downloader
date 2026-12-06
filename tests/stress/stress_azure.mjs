@@ -40,7 +40,7 @@ const SCENARIOS = {
   },
   'resume-after-restart': {
     desc: 'the tab is closed 5 times (checkpoint kept, sink rebuilt from the SAS URL each time)',
-    opts: { step: 2, blob_error_rate: 0.12, slow_polls: 1 },
+    opts: { step: 2, blob_error_rate: 0.2, slow_polls: 1 },
     config: { sliceSec: 900, parallel: 2, pageSize: 150, maxRows: 400, hours: 6 },
     pauses: 5
   }

@@ -84,10 +84,30 @@ nothing needed fixing. All 9 CLI stress scenarios pass.
 | 7.8 | An empty field list box showed on the page: a CSS rule overrode `hidden`. | `hidden` always wins inside the app. | screenshot |
 | 7.9 | Test harness: a browser test waited for "Done:" and could match the previous run's line. | The log is cleared first and the wait matches the full line. | browser test |
 
+## Version 1.10.1 (app): 10 days × 20 million events per day
+
+Found with a 200,448,000-row export (10 days at 20M/day, about 440 bytes a row, 88.6 GB before compression), run through both exporters against the forking mock. See [docs/STRESS_TEST.md](docs/STRESS_TEST.md#10-days--20-million-events-per-day-app-1101-cli-240).
+
+| # | Found | Fix | Test |
+|---|---|---|---|
+| 8.1 | Between slices the worker sat idle: the next slice's first pages were requested only after the last page of the previous slice had been written. A CPU profile of the worker showed 52% idle. | While the last pages of a slice download, the first pages of the next finished slice are requested. The memory-based limit on pages in flight still applies across both. | 10M-row browser run: 74,300 → 88,600 rows/s, exact |
+| 8.2 | Each 4 MB block was compressed, hashed and written before the next one was prepared, so encoding and compression never overlapped. | One block may be in progress while the next is encoded; the gzip stream waits only for back-pressure. Blocks stay in order, and a failed write still stops the file at the next block or at close. | 10M-row run: 88,600 → 93,100 rows/s; unit, engine, Azure and browser tests |
+| 8.3 | Rows with non-ASCII text were encoded twice: once to measure their size and again when written. | The UTF-8 size is counted without encoding. | unit tests; checked against `TextEncoder` for surrogate pairs and lone surrogates |
+| 8.x | Result | The whole 200M-row export: 44.2 → **35.3 min** (75,600 → 94,700 rows/s), exact, app Verify passed. | `volume_browser.mjs` |
+| 8.5 | Test harness: the field-sample unit test checked for leftover jobs before the (deliberately unawaited) delete request landed, failing about 1 run in 5. | It waits up to 2 s for the delete. | 8 runs in a row |
+| 8.4 | Test harness: the Azure `resume-after-restart` scenario sometimes drew no storage faults at a 12% fault rate, so its own "a fault was injected" check failed although every row arrived. | Fault rate raised to 20%. | 3 runs in a row and seeds 1–5 |
+
+## Version 1.10.2 (app): second stress round
+
+| # | Found | Fix | Test |
+|---|---|---|---|
+| 9.1 | A slice stopped the export after its search job vanished 3 times, even when rows had been saved between the vanishings. Engine stress seed 9 hit this (jobs gone at rows 200, 600, 600 and again). The same happened on 1.10.0. | Only vanishings in a row with no row saved in between count towards the 3; at most 20 re-runs per slice. | stress `vanishing-jobs` seed 9 (failed before) and seeds 31–38 |
+| 9.2 | The memory estimate for result pages in flight was 6 times their output size; measured, a page costs about 2.5 times. So 50,000-row pages of 440-byte rows were held to 3 in flight whatever the setting. | The estimate is 4 times, and "Requests in flight" defaults to 4. | 10M-row browser run: 92,800 → 105,000 rows/s, worker heap peak 154 → 217–273 MB. Six in flight was no faster and peaked at 349 MB. |
+
 ## Known limits, not fixed
 
 - With checksums on, the checkpoint outgrows browser storage (about 5 million characters) at about 63,000 files. From 1.9.0 the resume file in the export folder still allows a resume (folder mode only); it is rewritten at most every 30 seconds, so up to 30 seconds of files are redone.
 - A single event over about 500 MB cannot be exported through a browser.
 - The Azure upload is tested only against the mock blob store. Real Azure, its CORS rules, and a content security policy on a Splunk Cloud site that may block the storage host, are untested.
 - A scheduled start needs the tab open and the computer awake at that time.
-- Five failed or vanished jobs in a row for the same slice stop the export; Resume continues from the last saved file.
+- A slice stops the export when its job fails 5 times in a row, or vanishes 3 times in a row with no row saved in between; Resume continues from the last saved file.
