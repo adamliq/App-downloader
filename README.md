@@ -43,6 +43,8 @@ Output: `prefix_part00001.csv.gz`, `prefix_part00002.csv.gz`, … plus `prefix_m
 
 **Time range.** Earliest and Latest take Splunk relative times (`-7d@d`, `@d`, `now`), or pick a date and time with the pickers under each box. "Time zone for picked times" sets the zone of the pickers: this computer's zone (the default), UTC, or any named zone. The form shows what Earliest and Latest are in UTC. Picked times are sent to Splunk as exact epoch times, so the user's Splunk time-zone preference does not shift them. Changing the zone keeps the picked clock time.
 
+**PowerShell version.** `tools/Splunk-LargeExport.ps1` runs from PowerShell ISE (select all, Run Selection) with nothing to install; see [docs/POWERSHELL.md](docs/POWERSHELL.md). It has not been run yet.
+
 **New in 1.10.2.** Four result pages are downloaded at once by default (was three); a job that vanishes mid-download is re-run as long as rows are saved in between. The 200M-row test now takes 32 min.
 
 **New in 1.10.1.** About 25% faster in the browser: a 10-day export of 20 million events a day (200M rows, 88.6 GB) took 35 min instead of 44, every row checked. See [docs/STRESS_TEST.md](docs/STRESS_TEST.md).
