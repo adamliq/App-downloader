@@ -34,7 +34,7 @@
 })(typeof self !== 'undefined' ? self : this, function () {
   'use strict';
 
-  var VERSION = '1.10.2';
+  var VERSION = '1.10.3';
   var CHECKPOINT_VERSION = 2;
   var CHECKPOINT_KEY = 'large_export:checkpoint:v2';
   var INTERNAL_KEEP = { _time: true, _raw: true };
@@ -2910,6 +2910,8 @@
     }
 
     function setRunning(running) {
+      // Drives the small "working" animation (large_export.css).
+      statusEl.classList.toggle('lx-working', !!running);
       btnFolder.disabled = running || !hasFolderApi;
       btnDl.disabled = running;
       btnStop.disabled = !running;
