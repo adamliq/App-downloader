@@ -297,3 +297,21 @@ What changed between 1.10.0 and 1.10.1 (see FIXES.md 8.1–8.3): a CPU profile o
 while the current slice finishes, and one block can be written while the next is encoded. In the 10M-row
 profile run the worker is now idle 42% of the time: the rest of the gap to the CLI is the single browser
 thread doing JSON parsing, CSV, gzip and SHA-256, against four CLI processes.
+
+### Second round (app 1.10.2)
+
+Engine stress on new seeds (6–17) found one failure: seed 9 of `vanishing-jobs` stopped after a slice's job
+vanished a fourth time, although rows were saved in between (FIXES.md 9.1). After the fix seeds 6–17 and 31–38
+pass, as do the Azure scenarios (seeds 6–8) and the CLI stress suite.
+
+Requests in flight: measured on the 10M-row run, a waiting page costs about 2.5 times its output size, not 6.
+With the estimate at 4 and a default of 4 pages in flight (FIXES.md 9.2), the same 200,448,000-row export:
+
+| | App 1.10.1 | **App 1.10.2** |
+|---|---|---|
+| Time | 35.3 min | **31.8 min** |
+| Throughput | 94,700 rows/s | **105,200 rows/s** |
+| Rows | exact | exact: 0 missing, 0 duplicated, 0 warnings |
+| Worker live heap (first → last quarter) | 40 → 35 MB | 81 → 70 MB (peak 295 MB) |
+| Renderer RSS | ≤ 443 MB | ≤ 514 MB |
+| App Verify | passed, 30.2 s | passed, 31.8 s |
