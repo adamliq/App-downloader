@@ -34,7 +34,7 @@
 })(typeof self !== 'undefined' ? self : this, function () {
   'use strict';
 
-  var VERSION = '1.10.3';
+  var VERSION = '1.12.0';
   var CHECKPOINT_VERSION = 2;
   var CHECKPOINT_KEY = 'large_export:checkpoint:v2';
   var INTERNAL_KEEP = { _time: true, _raw: true };
@@ -2645,8 +2645,24 @@
       return await win.showDirectoryPicker({ id: 'large-export', mode: 'readwrite', startIn: 'downloads' });
     } catch (e) {
       if (isAbort(e)) throw e; // the user closed the picker
-      throw new Error('The browser did not allow access to a folder (' + (e.name || 'error') + ': ' + e.message + '). ' + FOLDER_HELP);
+      throw new Error(folderPickerMessage(e));
     }
+  }
+
+  /** What to tell the user when the folder picker fails, by the kind of failure. */
+  function folderPickerMessage(e) {
+    var head = 'The browser did not allow access to a folder (' + (e.name || 'error') + ': ' + e.message + '). ';
+    // The picker never opened: file access is blocked for this site, by a site setting or by company policy.
+    if (e.name === 'NotAllowedError') {
+      return head + 'The folder window was blocked before it opened, so this is a browser setting and not the folder you chose. ' +
+        '1) Click the padlock left of the address, open the permissions for this site, and set "File editing" to Ask or Allow. ' +
+        '2) If it is greyed out or missing, it is set by company policy: open edge://policy (or chrome://policy) and look for ' +
+        'DefaultFileSystemWriteGuardSetting, DefaultFileSystemReadGuardSetting or FileSystemWriteBlockedForUrls, and ask IT to allow this Splunk site. ' +
+        '3) Meanwhile "Start (download parts)" and "Upload to Azure" work without folder access.';
+    }
+    // The click was too long ago (for example a question was open for a while in between).
+    if (e.name === 'SecurityError') return head + 'Click the button again: the browser only opens the folder window right after a click.';
+    return head + FOLDER_HELP;
   }
 
   /** Write and delete a tiny file, so a blocked or read-only folder fails now and not an hour in. */
@@ -2672,7 +2688,10 @@
 
   var FORM_HTML = [
     '<div class="lx">',
+    '  <div class="lx-head"><div class="lx-logo" aria-hidden="true"></div><div class="lx-head-text">',
+    '  <div class="lx-title">Large Export <span class="lx-version"></span></div>',
     '  <div class="lx-intro">Export large search results in pieces. The search is split into time slices, each slice runs as its own job, and results are paged and written as split (optionally gzipped) files. In Chrome/Edge files stream straight into a folder you choose; other browsers download each part.</div>',
+    '  </div></div>',
     '  <div class="lx-caps"></div>',
     '  <div class="lx-resume" hidden></div>',
     '  <div class="lx-profiles"><label>Saved settings <select class="lx-profile"><option value="">(none)</option></select></label>',
@@ -2746,6 +2765,7 @@
     '    <div class="lx-hint">Files go straight to the container instead of a folder. The storage account needs a CORS rule that allows this Splunk site (methods PUT, DELETE, OPTIONS; headers *).</div>',
     '    <div class="lx-row"><button class="btn lx-start-azure">Upload to Azure &amp; start</button></div>',
     '  </fieldset>',
+    '  <div class="lx-section lx-run"><div class="lx-legend">Start</div>',
     '  <div class="lx-actions lx-when"><label title="Leave empty to start at once. The tab must stay open until then.">Start at (this computer\'s time, optional) <input type="datetime-local" class="lx-start-at"></label></div>',
     '  <div class="lx-actions">',
     '    <button class="btn btn-primary lx-start-folder">Choose folder &amp; start</button>',
@@ -2764,8 +2784,18 @@
     '  <div class="lx-queue" hidden></div>',
     '  <div class="lx-redo" hidden></div>',
     '  <div class="lx-hint">Keep this tab open while the export runs. It may be in the background, but if Edge puts tabs to sleep, add this Splunk site under Settings &gt; System and performance &gt; "Never put these sites to sleep".</div>',
+    '  </div>',
     '  <div class="lx-status" hidden>',
+    '    <div class="lx-status-head"><span class="lx-state"></span><span class="lx-pct"></span></div>',
     '    <div class="lx-bar"><div class="lx-bar-fill"></div></div>',
+    '    <div class="lx-tiles" hidden>',
+    '      <div class="lx-tile"><div class="lx-tile-v" data-k="slices"></div><div class="lx-tile-l">Slices done</div></div>',
+    '      <div class="lx-tile"><div class="lx-tile-v" data-k="rows"></div><div class="lx-tile-l">Rows</div></div>',
+    '      <div class="lx-tile"><div class="lx-tile-v" data-k="size"></div><div class="lx-tile-l">Uncompressed</div></div>',
+    '      <div class="lx-tile"><div class="lx-tile-v" data-k="files"></div><div class="lx-tile-l">Files</div></div>',
+    '      <div class="lx-tile"><div class="lx-tile-v" data-k="speed"></div><div class="lx-tile-l">Rows per second</div></div>',
+    '      <div class="lx-tile"><div class="lx-tile-v" data-k="eta"></div><div class="lx-tile-l">Time left</div></div>',
+    '    </div>',
     '    <div class="lx-stats"></div>',
     '  </div>',
     '  <pre class="lx-log" aria-live="polite"></pre>',
@@ -2787,6 +2817,7 @@
     var field = function (n) { return rootEl.querySelector('[name="' + n + '"]'); };
     var logEl = $('.lx-log');
     var statusEl = $('.lx-status');
+    $('.lx-version').textContent = 'v' + VERSION;
     var statsEl = $('.lx-stats');
     var barEl = $('.lx-bar-fill');
     var btnFolder = $('.lx-start-folder');
@@ -2855,10 +2886,30 @@
       logEl.scrollTop = logEl.scrollHeight;
     }
 
+    // The badge on the status card: run, wait, done, paused or error.
+    function setState(kind, text) {
+      statusEl.setAttribute('data-state', kind);
+      $('.lx-state').textContent = text;
+    }
+    function setPct(frac) {
+      $('.lx-pct').textContent = frac === null ? '' : Math.floor(Math.min(1, Math.max(0, frac)) * 100) + '%';
+    }
+    function tile(key, text) { rootEl.querySelector('.lx-tile-v[data-k="' + key + '"]').textContent = text; }
+    var PHASES = { searching: 'Searching', downloading: 'Downloading', writing: 'Writing', done: 'Finishing' };
+
     function onProgress(p) {
       statusEl.hidden = false;
       var frac = p.phase === 'done' ? 1 : p.fraction;
       barEl.style.width = (Math.min(1, frac) * 100).toFixed(1) + '%';
+      setState('run', PHASES[p.phase] || 'Exporting');
+      setPct(frac);
+      $('.lx-tiles').hidden = false;
+      tile('slices', p.slicesDone.toLocaleString() + ' / ' + p.slicesTotal.toLocaleString());
+      tile('rows', p.rows.toLocaleString());
+      tile('size', formatBytes(p.bytes));
+      tile('files', String(p.parts));
+      tile('speed', Math.round(p.rowsPerSec).toLocaleString());
+      tile('eta', p.etaSec ? formatDuration(p.etaSec) : '-');
       statsEl.textContent = [
         'Slices ' + p.slicesDone.toLocaleString() + ' / ' + p.slicesTotal.toLocaleString() + ' done' + (p.phase ? ' (' + p.phase + (p.jobProgress !== undefined && p.phase === 'searching' ? ' ' + Math.round(p.jobProgress * 100) + '%' : '') + ')' : ''),
         p.rows.toLocaleString() + ' rows',
@@ -2912,6 +2963,8 @@
     function setRunning(running) {
       // Drives the small "working" animation (large_export.css).
       statusEl.classList.toggle('lx-working', !!running);
+      if (running) { setState('run', 'Working'); setPct(null); $('.lx-tiles').hidden = true; }
+      else if (statusEl.getAttribute('data-state') === 'run') setState('paused', 'Stopped');
       btnFolder.disabled = running || !hasFolderApi;
       btnDl.disabled = running;
       btnStop.disabled = !running;
@@ -3090,9 +3143,13 @@
         rememberLast(resumeFrom ? resumeFrom.config : cfg, manifest, resumeFrom ? '' : profileSel.value);
         showRedo(resumeFrom ? resumeFrom.config : cfg, manifest);
         if (manifest.warnings.length) log('warn', manifest.warnings.length + ' warning(s); see the manifest file.');
+        setState('done', 'Finished');
+        setPct(1);
+        tile('eta', '-');
         announce('Done', manifest.rows.toLocaleString() + ' rows in ' + manifest.parts.length + ' file(s)' + (manifest.warnings.length ? ', ' + manifest.warnings.length + ' warning(s)' : '') + '.');
         return true;
       } catch (e) {
+        setState(isAbort(e) ? 'paused' : 'error', isAbort(e) ? (waitingForStart || !controller ? 'Cancelled' : 'Paused') : 'Stopped with an error');
         if (isAbort(e) && waitingForStart) log('warn', 'Cancelled before the start time.');
         else if (isAbort(e) && !controller) log('warn', 'Cancelled.');
         else if (isAbort(e)) { log('warn', 'Paused. Everything up to the last completed file is saved; use Resume to continue.'); announce('Paused', 'Use Resume to continue.'); }
@@ -3138,6 +3195,7 @@
       var at = new Date(v).getTime();
       if (!(at > Date.now())) return;
       waitingForStart = true;
+      setState('wait', 'Scheduled');
       log('info', 'Waiting until ' + new Date(at).toLocaleString() + ' to start. Keep this tab open (it may be in the background) and the computer awake; Pause cancels.');
       statusEl.hidden = false;
       while (Date.now() < at) {
@@ -3298,13 +3356,17 @@
           onProgress: function (done, total) {
             barEl.style.width = (total ? done / total * 100 : 100).toFixed(1) + '%';
             statsEl.textContent = 'Verifying: ' + formatBytes(done) + ' of ' + formatBytes(total);
+            setState('run', 'Verifying');
+            setPct(total ? done / total : 1);
           }
         });
         r.problems.forEach(function (p) { log('error', p); });
         r.extras.forEach(function (n) { log('warn', 'Leftover file that is not part of the export: ' + n); });
         if (r.ok) log('info', 'Verified: ' + r.files.toLocaleString() + ' file(s), ' + r.rows.toLocaleString() + ' rows, ' + formatBytes(r.bytes) + ' on disk. Everything matches the manifest.');
         else log('error', 'Verification failed: ' + r.problems.length + ' problem(s).');
+        setState(r.ok ? 'done' : 'error', r.ok ? 'Verified' : 'Verification failed');
       } catch (err) {
+        setState(isAbort(err) ? 'paused' : 'error', isAbort(err) ? 'Cancelled' : 'Stopped with an error');
         log(isAbort(err) ? 'warn' : 'error', isAbort(err) ? 'Verification cancelled.' : (err.message || String(err)));
       } finally {
         controller = null;
@@ -3805,6 +3867,7 @@
     azureSinkFactory: azureSinkFactory, parseBlobUrl: parseBlobUrl,
     preflight: preflight, normalizeConfig: normalizeConfig,
     sampleFields: sampleFields,
+    folderPickerMessage: folderPickerMessage,
     tsvCell: tsvCell,
     zonedIso: zonedIso,
     zoneOffsetMinutes: zoneOffsetMinutes,

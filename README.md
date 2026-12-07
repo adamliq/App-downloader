@@ -19,7 +19,7 @@ See [docs/RESEARCH.md](docs/RESEARCH.md) for the problem analysis and the other 
 
 ### Install
 ```bash
-./tools/package_app.sh          # -> dist/large_export-1.10.3.spl (a built copy is committed in dist/)
+./tools/package_app.sh          # -> dist/large_export-1.12.0.spl (a built copy is committed in dist/)
 ```
 - **Splunk Cloud**: Apps → Manage Apps → *Upload App* (private app). It goes through automated vetting. The app has no Python, no REST handlers, no inputs and no outbound connections, only a Simple XML dashboard with a JS/CSS file.
 - **Splunk Enterprise**: Apps → Install app from file, or untar into `$SPLUNK_HOME/etc/apps/`.
@@ -42,6 +42,10 @@ Output: `prefix_part00001.csv.gz`, `prefix_part00002.csv.gz`, … plus `prefix_m
 **Verify a folder** re-reads a finished export and checks every file against the manifest: present, right size, right SHA-256, no leftovers.
 
 **Time range.** Earliest and Latest take Splunk relative times (`-7d@d`, `@d`, `now`), or pick a date and time with the pickers under each box. "Time zone for picked times" sets the zone of the pickers: this computer's zone (the default), UTC, or any named zone. The form shows what Earliest and Latest are in UTC. Picked times are sent to Splunk as exact epoch times, so the user's Splunk time-zone preference does not shift them. Changing the zone keeps the picked clock time.
+
+**New in 1.12.0.** Page design: a header with the version, a "Start" card for the buttons, icons on the section headings, and a status card with a state badge (Searching, Downloading, Paused, Finished, Stopped with an error), the percentage, and figures for slices, rows, size, files, speed and time left.
+
+**New in 1.11.0.** A new look: sections as cards, clearer fields and buttons, one highlighted start button, and warnings and errors marked in the log. A blocked folder window now gets its own explanation (1.10.4).
 
 **New in 1.10.3.** While an export, estimate or verify runs, stripes move along the progress bar and a small ring spins before the status line (off when the system asks for reduced motion).
 
@@ -167,7 +171,7 @@ The package passes Splunk AppInspect 4.4.0 with no errors, failures or warnings,
 
 ```bash
 pip install splunk-appinspect
-splunk-appinspect inspect dist/large_export-1.10.3.spl --mode precert --included-tags cloud --included-tags private_app
+splunk-appinspect inspect dist/large_export-1.12.0.spl --mode precert --included-tags cloud --included-tags private_app
 ```
 
 This is the same static check Splunk Cloud runs when you upload a private app. It is not a substitute for installing it on your stack.
