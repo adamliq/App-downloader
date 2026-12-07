@@ -952,3 +952,13 @@ test('Azure Blob sink: export straight into a container, through faults; large f
   assert.throws(() => LX.parseBlobUrl('https://acct.blob.core.windows.net/?sv=1&sig=x'), /container/);
   await mock({ reset: 1 });
 });
+
+test('folder picker failures are explained by kind', () => {
+  const blocked = LX.folderPickerMessage({ name: 'NotAllowedError', message: 'not allowed' });
+  assert.match(blocked, /did not allow access to a folder \(NotAllowedError: not allowed\)/);
+  assert.match(blocked, /File editing/);
+  assert.match(blocked, /policy/);
+  assert.match(blocked, /download parts/);
+  assert.match(LX.folderPickerMessage({ name: 'SecurityError', message: 'gesture' }), /Click the button again/);
+  assert.match(LX.folderPickerMessage({ name: 'TypeError', message: 'x' }), /Pick or create a normal folder/);
+});

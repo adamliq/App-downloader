@@ -34,7 +34,7 @@
 })(typeof self !== 'undefined' ? self : this, function () {
   'use strict';
 
-  var VERSION = '1.10.3';
+  var VERSION = '1.10.4';
   var CHECKPOINT_VERSION = 2;
   var CHECKPOINT_KEY = 'large_export:checkpoint:v2';
   var INTERNAL_KEEP = { _time: true, _raw: true };
@@ -2645,8 +2645,24 @@
       return await win.showDirectoryPicker({ id: 'large-export', mode: 'readwrite', startIn: 'downloads' });
     } catch (e) {
       if (isAbort(e)) throw e; // the user closed the picker
-      throw new Error('The browser did not allow access to a folder (' + (e.name || 'error') + ': ' + e.message + '). ' + FOLDER_HELP);
+      throw new Error(folderPickerMessage(e));
     }
+  }
+
+  /** What to tell the user when the folder picker fails, by the kind of failure. */
+  function folderPickerMessage(e) {
+    var head = 'The browser did not allow access to a folder (' + (e.name || 'error') + ': ' + e.message + '). ';
+    // The picker never opened: file access is blocked for this site, by a site setting or by company policy.
+    if (e.name === 'NotAllowedError') {
+      return head + 'The folder window was blocked before it opened, so this is a browser setting and not the folder you chose. ' +
+        '1) Click the padlock left of the address, open the permissions for this site, and set "File editing" to Ask or Allow. ' +
+        '2) If it is greyed out or missing, it is set by company policy: open edge://policy (or chrome://policy) and look for ' +
+        'DefaultFileSystemWriteGuardSetting, DefaultFileSystemReadGuardSetting or FileSystemWriteBlockedForUrls, and ask IT to allow this Splunk site. ' +
+        '3) Meanwhile "Start (download parts)" and "Upload to Azure" work without folder access.';
+    }
+    // The click was too long ago (for example a question was open for a while in between).
+    if (e.name === 'SecurityError') return head + 'Click the button again: the browser only opens the folder window right after a click.';
+    return head + FOLDER_HELP;
   }
 
   /** Write and delete a tiny file, so a blocked or read-only folder fails now and not an hour in. */
@@ -3805,6 +3821,7 @@
     azureSinkFactory: azureSinkFactory, parseBlobUrl: parseBlobUrl,
     preflight: preflight, normalizeConfig: normalizeConfig,
     sampleFields: sampleFields,
+    folderPickerMessage: folderPickerMessage,
     tsvCell: tsvCell,
     zonedIso: zonedIso,
     zoneOffsetMinutes: zoneOffsetMinutes,
