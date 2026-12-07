@@ -43,6 +43,8 @@ Output: `prefix_part00001.csv.gz`, `prefix_part00002.csv.gz`, … plus `prefix_m
 
 **Time range.** Earliest and Latest take Splunk relative times (`-7d@d`, `@d`, `now`), or pick a date and time with the pickers under each box. "Time zone for picked times" sets the zone of the pickers: this computer's zone (the default), UTC, or any named zone. The form shows what Earliest and Latest are in UTC. Picked times are sent to Splunk as exact epoch times, so the user's Splunk time-zone preference does not shift them. Changing the zone keeps the picked clock time.
 
+**New in 1.13.0.** On a wide window (1360 px or more) the form is on the left and the start buttons, status and log stay in view on the right. Progress is drawn at most once per screen frame, and the log only follows the newest line while you are at its end.
+
 **New in 1.12.0.** Page design: a header with the version, a "Start" card for the buttons, icons on the section headings, and a status card with a state badge (Searching, Downloading, Paused, Finished, Stopped with an error), the percentage, and figures for slices, rows, size, files, speed and time left.
 
 **New in 1.11.0.** A new look: sections as cards, clearer fields and buttons, one highlighted start button, and warnings and errors marked in the log. A blocked folder window now gets its own explanation (1.10.4).

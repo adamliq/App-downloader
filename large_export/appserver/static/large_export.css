@@ -162,7 +162,8 @@
    Page design (1.12.0): header, section icons, start card, status card
    with a state badge and figures.
    ------------------------------------------------------------------ */
-.lx { max-width: 1120px; padding: 0 20px 20px; overflow: hidden; border: 1px solid var(--lx-line); }
+.lx { max-width: 1120px; padding: 0 20px 20px; border: 1px solid var(--lx-line); }
+.lx .lx-head { border-radius: 9px 9px 0 0; }
 
 /* header */
 .lx .lx-head {
@@ -228,3 +229,20 @@
 @media (prefers-reduced-motion: reduce) { .lx .lx-state::before { animation: none !important; } }
 /* The figures replace the one-line summary while an export runs. */
 .lx .lx-tiles:not([hidden]) + .lx-stats { display: none; }
+
+/* ------------------------------------------------------------------
+   Layout (1.13.0): on a wide window the form is on the left and the
+   start buttons, status and log stay in view on the right.
+   ------------------------------------------------------------------ */
+.lx .lx-status { margin-top: 0; }
+@media (min-width: 1360px) {
+  .lx { max-width: 1680px; }
+  .lx .lx-cols { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(460px, 1fr); gap: 0 18px; align-items: start; }
+  .lx .lx-main, .lx .lx-side { min-width: 0; }
+  .lx .lx-side { position: sticky; top: 10px; max-height: calc(100vh - 20px); display: flex; flex-direction: column; }
+  .lx .lx-side > * { flex: 0 0 auto; }
+  .lx .lx-side .lx-log { flex: 1 1 auto; min-height: 120px; max-height: none; margin-top: 0; }
+  .lx .lx-side .lx-log > div { padding-left: 8px; text-indent: 0; overflow-wrap: anywhere; }
+  .lx .lx-side .lx-tiles { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .lx .lx-side .lx-status { margin-bottom: 14px; }
+}

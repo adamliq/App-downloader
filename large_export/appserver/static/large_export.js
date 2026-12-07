@@ -34,7 +34,7 @@
 })(typeof self !== 'undefined' ? self : this, function () {
   'use strict';
 
-  var VERSION = '1.12.0';
+  var VERSION = '1.13.0';
   var CHECKPOINT_VERSION = 2;
   var CHECKPOINT_KEY = 'large_export:checkpoint:v2';
   var INTERNAL_KEEP = { _time: true, _raw: true };
@@ -2694,6 +2694,7 @@
     '  </div></div>',
     '  <div class="lx-caps"></div>',
     '  <div class="lx-resume" hidden></div>',
+    '  <div class="lx-cols"><div class="lx-main">',
     '  <div class="lx-profiles"><label>Saved settings <select class="lx-profile"><option value="">(none)</option></select></label>',
     '    <button class="btn lx-profile-save" title="Save the current form under a name.">Save as...</button>',
     '    <button class="btn lx-profile-delete">Delete</button>',
@@ -2765,6 +2766,7 @@
     '    <div class="lx-hint">Files go straight to the container instead of a folder. The storage account needs a CORS rule that allows this Splunk site (methods PUT, DELETE, OPTIONS; headers *).</div>',
     '    <div class="lx-row"><button class="btn lx-start-azure">Upload to Azure &amp; start</button></div>',
     '  </fieldset>',
+    '  </div><div class="lx-side">',
     '  <div class="lx-section lx-run"><div class="lx-legend">Start</div>',
     '  <div class="lx-actions lx-when"><label title="Leave empty to start at once. The tab must stay open until then.">Start at (this computer\'s time, optional) <input type="datetime-local" class="lx-start-at"></label></div>',
     '  <div class="lx-actions">',
@@ -2799,6 +2801,7 @@
     '    <div class="lx-stats"></div>',
     '  </div>',
     '  <pre class="lx-log" aria-live="polite"></pre>',
+    '  </div></div>',
     '</div>'
   ].join('\n');
 
@@ -2881,9 +2884,24 @@
       var line = doc.createElement('div');
       line.className = 'lx-log-' + level;
       line.textContent = new Date().toLocaleTimeString() + '  ' + msg;
+      // Follow the newest line only if the reader has not scrolled up; one scroll per frame.
+      if (!logScrollQueued) {
+        var atEnd = logEl.scrollHeight - logEl.scrollTop - logEl.clientHeight < 40;
+        if (atEnd) {
+          logScrollQueued = true;
+          nextFrame(function () { logScrollQueued = false; logEl.scrollTop = logEl.scrollHeight; });
+        }
+      }
       logEl.appendChild(line);
       while (logEl.childNodes.length > 2000) logEl.removeChild(logEl.firstChild);
-      logEl.scrollTop = logEl.scrollHeight;
+    }
+    var logScrollQueued = false;
+    // Runs fn before the next repaint (or soon, where the page is in the background).
+    function nextFrame(fn) {
+      var done = false;
+      var run = function () { if (!done) { done = true; fn(); } };
+      if (win.requestAnimationFrame) win.requestAnimationFrame(run);
+      win.setTimeout(run, 250);
     }
 
     // The badge on the status card: run, wait, done, paused or error.
@@ -2894,10 +2912,23 @@
     function setPct(frac) {
       $('.lx-pct').textContent = frac === null ? '' : Math.floor(Math.min(1, Math.max(0, frac)) * 100) + '%';
     }
-    function tile(key, text) { rootEl.querySelector('.lx-tile-v[data-k="' + key + '"]').textContent = text; }
+    var tiles = {};
+    Array.prototype.forEach.call(rootEl.querySelectorAll('.lx-tile-v'), function (el) { tiles[el.getAttribute('data-k')] = el; });
+    function tile(key, text) { if (tiles[key].textContent !== text) tiles[key].textContent = text; }
     var PHASES = { searching: 'Searching', downloading: 'Downloading', writing: 'Writing', done: 'Finishing' };
 
+    // Progress can arrive many times a second: only the latest is drawn, once per frame.
+    var pendingProgress = null;
     function onProgress(p) {
+      var queued = pendingProgress !== null;
+      pendingProgress = p;
+      if (p.phase === 'done') { drawProgress(); return; }
+      if (!queued) nextFrame(drawProgress);
+    }
+    function drawProgress() {
+      var p = pendingProgress;
+      pendingProgress = null;
+      if (!p) return;
       statusEl.hidden = false;
       var frac = p.phase === 'done' ? 1 : p.fraction;
       barEl.style.width = (Math.min(1, frac) * 100).toFixed(1) + '%';
@@ -3143,12 +3174,14 @@
         rememberLast(resumeFrom ? resumeFrom.config : cfg, manifest, resumeFrom ? '' : profileSel.value);
         showRedo(resumeFrom ? resumeFrom.config : cfg, manifest);
         if (manifest.warnings.length) log('warn', manifest.warnings.length + ' warning(s); see the manifest file.');
+        pendingProgress = null;
         setState('done', 'Finished');
         setPct(1);
         tile('eta', '-');
         announce('Done', manifest.rows.toLocaleString() + ' rows in ' + manifest.parts.length + ' file(s)' + (manifest.warnings.length ? ', ' + manifest.warnings.length + ' warning(s)' : '') + '.');
         return true;
       } catch (e) {
+        pendingProgress = null;   // a progress update still waiting to be drawn must not overwrite the end state
         setState(isAbort(e) ? 'paused' : 'error', isAbort(e) ? (waitingForStart || !controller ? 'Cancelled' : 'Paused') : 'Stopped with an error');
         if (isAbort(e) && waitingForStart) log('warn', 'Cancelled before the start time.');
         else if (isAbort(e) && !controller) log('warn', 'Cancelled.');
