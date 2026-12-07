@@ -157,3 +157,74 @@
 .lx .lx-log > div + div { margin-top: 1px; }
 .lx .lx-log .lx-log-warn { color: #8a5300; background: #fff8e5; border-left-color: #e0a100; }
 .lx .lx-log .lx-log-error { color: #a61b1b; background: #fdecec; border-left-color: #d64545; font-weight: 600; }
+
+/* ------------------------------------------------------------------
+   Page design (1.12.0): header, section icons, start card, status card
+   with a state badge and figures.
+   ------------------------------------------------------------------ */
+.lx { max-width: 1120px; padding: 0 20px 20px; overflow: hidden; border: 1px solid var(--lx-line); }
+
+/* header */
+.lx .lx-head {
+  display: flex; align-items: center; gap: 16px; margin: 0 -20px 16px; padding: 18px 22px;
+  background: linear-gradient(120deg, #17365d 0%, #1f6fd6 70%, #3b8ee8 100%); color: #fff;
+}
+.lx .lx-logo {
+  flex: 0 0 46px; height: 46px; border-radius: 11px; background-color: rgba(255, 255, 255, .16);
+  background-repeat: no-repeat; background-position: center; background-size: 26px 26px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='white' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 3v11'/%3E%3Cpath d='M7.5 10 12 14.5 16.5 10'/%3E%3Cpath d='M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2'/%3E%3C/svg%3E");
+}
+.lx .lx-title { font-size: 20px; font-weight: 650; line-height: 1.2; letter-spacing: -.01em; }
+.lx .lx-version { font-size: 11px; font-weight: 600; vertical-align: 3px; margin-left: 8px; padding: 2px 7px; border-radius: 10px; background: rgba(255, 255, 255, .2); }
+.lx .lx-head .lx-intro { color: rgba(255, 255, 255, .88); font-size: 13px; margin: 5px 0 0; max-width: 860px; }
+
+/* section headings with an icon */
+.lx .lx-section legend, .lx .lx-legend {
+  display: flex; align-items: center; gap: 9px; font-size: 15px; font-weight: 650; color: var(--lx-ink);
+  padding-bottom: 10px; margin-bottom: 12px; border-bottom: 1px solid #edf0f3;
+}
+.lx .lx-section legend::before, .lx .lx-legend::before {
+  content: ""; flex: 0 0 26px; height: 26px; border-radius: 7px; background-color: #e8f0fc;
+  background-repeat: no-repeat; background-position: center; background-size: 15px 15px;
+}
+.lx .lx-section:nth-of-type(1) legend::before { background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%231f6fd6' stroke-width='2.4' stroke-linecap='round'%3E%3Ccircle cx='11' cy='11' r='7'/%3E%3Cpath d='m20 20-4-4'/%3E%3C/svg%3E"); }
+.lx .lx-section:nth-of-type(2) legend::before { background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%231f6fd6' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z'/%3E%3Cpath d='M14 3v5h5'/%3E%3Cpath d='M9 13h6M9 17h6'/%3E%3C/svg%3E"); }
+.lx .lx-azure legend::before { background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%231f6fd6' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M7 18a4 4 0 0 1-.5-7.97 5.5 5.5 0 0 1 10.7-1.1A4.5 4.5 0 0 1 17.5 18'/%3E%3Cpath d='M12 20v-8M9 14.5l3-3 3 3'/%3E%3C/svg%3E"); }
+.lx .lx-run .lx-legend::before { background-color: #e6f5ea; background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%232f9e55'%3E%3Cpath d='M8 5.5v13l11-6.5z'/%3E%3C/svg%3E"); }
+.lx .lx-run .lx-hint { margin-bottom: 0; }
+.lx .lx-run .lx-when { margin-bottom: 10px; align-items: center; }
+.lx .lx-run .btn-primary { padding: 8px 16px; font-size: 14px; }
+.lx .lx-queue-actions { padding-top: 10px; border-top: 1px dashed #e3e7ec; }
+
+/* status card */
+.lx .lx-status { padding: 14px 16px 10px; border-left: 4px solid var(--lx-accent); }
+.lx .lx-status[data-state="done"] { border-left-color: var(--lx-go); }
+.lx .lx-status[data-state="paused"], .lx .lx-status[data-state="wait"] { border-left-color: #e0a100; }
+.lx .lx-status[data-state="error"] { border-left-color: #d64545; }
+.lx .lx-status-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 9px; }
+.lx .lx-state {
+  display: inline-flex; align-items: center; gap: 7px; padding: 3px 11px 3px 9px; border-radius: 999px;
+  font-size: 12px; font-weight: 600; background: #e8f0fc; color: #174ea6;
+}
+.lx .lx-state::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+.lx .lx-state:empty { display: none; }
+.lx .lx-working .lx-state::before, .lx .lx-status.lx-working .lx-state::before { animation: lx-pulse 1.2s ease-in-out infinite; }
+.lx .lx-status[data-state="done"] .lx-state { background: #e6f5ea; color: #1e7a40; }
+.lx .lx-status[data-state="paused"] .lx-state, .lx .lx-status[data-state="wait"] .lx-state { background: #fff3d1; color: #8a5300; }
+.lx .lx-status[data-state="error"] .lx-state { background: #fdecec; color: #a61b1b; }
+.lx .lx-status[data-state="error"] .lx-bar-fill { background-color: #d64545; }
+.lx .lx-status[data-state="paused"] .lx-bar-fill { background-color: #e0a100; }
+.lx .lx-pct { font-size: 20px; font-weight: 650; font-variant-numeric: tabular-nums; color: var(--lx-ink); }
+.lx .lx-bar { height: 14px; border-radius: 7px; }
+.lx .lx-bar-fill { border-radius: 7px; }
+.lx .lx-tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; margin: 12px 0 4px; }
+.lx .lx-tile { background: #f6f8fa; border: 1px solid #e6eaee; border-radius: 8px; padding: 9px 12px; min-width: 0; }
+.lx .lx-tile-v { font-size: 18px; font-weight: 650; line-height: 1.25; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.lx .lx-tile-l { font-size: 11px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: var(--lx-muted); margin-top: 2px; }
+.lx .lx-stats { color: var(--lx-muted); font-size: 11.5px; margin: 8px 0 2px; }
+.lx .lx-stats:empty { display: none; }
+.lx .lx-status.lx-working .lx-stats::before { display: none; }
+@keyframes lx-pulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: .35; transform: scale(.75); } }
+@media (prefers-reduced-motion: reduce) { .lx .lx-state::before { animation: none !important; } }
+/* The figures replace the one-line summary while an export runs. */
+.lx .lx-tiles:not([hidden]) + .lx-stats { display: none; }
