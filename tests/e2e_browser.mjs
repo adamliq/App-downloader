@@ -22,6 +22,7 @@ const page_url = origin.replace('127.0.0.1', 'localhost') + '/en-US/app/large_ex
 const browser = await chromium.launch();
 try {
   const ctx = await browser.newContext({ acceptDownloads: true });
+  await ctx.addInitScript(() => localStorage.setItem('large_export:more:v1', '{"search":true,"output":true,"azure":true}'));
   const page = await ctx.newPage();
   page.on('pageerror', (e) => { throw e; });
 
@@ -221,6 +222,7 @@ try {
   // ---- 9. Date and time pickers, in a browser set to Sydney time (UTC+11) ----
   // The mock's "now" is 2023-11-14T22:13:20Z = 2023-11-15 09:13:20 in Sydney.
   const ctx2 = await browser.newContext({ timezoneId: 'Australia/Sydney', locale: 'en-AU' });
+  await ctx2.addInitScript(() => localStorage.setItem('large_export:more:v1', '{"search":true,"output":true,"azure":true}'));
   const p2 = await ctx2.newPage();
   p2.on('pageerror', (e) => { throw e; });
   await p2.addInitScript(() => {
@@ -300,6 +302,7 @@ try {
   // failed jobs, and a 3-second outage after which Splunk has forgotten its jobs.
   await fetch(origin + '/_mock?' + new URLSearchParams({ reset: 1, opts: JSON.stringify({ html_rate: 0.04, badjson_rate: 0.04, busy_dispatches: 3, job_fail_rate: 0.1, outage_after: 45, outage_secs: 3, seed: 7 }) }));
   const ctx3 = await browser.newContext();
+  await ctx3.addInitScript(() => localStorage.setItem('large_export:more:v1', '{"search":true,"output":true,"azure":true}'));
   const p3 = await ctx3.newPage();
   p3.on('pageerror', (e) => { throw e; });
   await p3.addInitScript(() => {
@@ -337,6 +340,7 @@ try {
   // ---- 11. Form features of 1.9.0 ----
   await fetch(origin + '/_mock?' + new URLSearchParams({ reset: 1 }));
   const ctx4 = await browser.newContext({ timezoneId: 'Australia/Sydney', locale: 'en-AU' });
+  await ctx4.addInitScript(() => localStorage.setItem('large_export:more:v1', '{"search":true,"output":true,"azure":true}'));
   const p4 = await ctx4.newPage();
   p4.on('pageerror', (e) => { throw e; });
   let promptAnswer = 'Nightly web';
@@ -484,6 +488,7 @@ try {
   await fetch(origin + '/_mock?' + new URLSearchParams({ reset: 1 }));
   const qsite = origin.replace('127.0.0.1', 'localhost');
   const qctx = await browser.newContext({ timezoneId: 'Australia/Sydney', locale: 'en-AU', acceptDownloads: true });
+  await qctx.addInitScript(() => localStorage.setItem('large_export:more:v1', '{"search":true,"output":true,"azure":true}'));
   const q5 = await qctx.newPage();
   q5.on('pageerror', (e) => { throw e; });
   q5.on('dialog', (d) => (d.type() === 'prompt' ? d.accept('Web daily') : d.accept()));
@@ -659,6 +664,7 @@ try {
   await fetch(origin + '/_mock?' + new URLSearchParams({ reset: 1 }));
   await fetch(origin + '/_mock?' + new URLSearchParams({ opts: JSON.stringify({ slow_polls: 2 }) }));
   const qctx6 = await browser.newContext({ acceptDownloads: true });
+  await qctx6.addInitScript(() => localStorage.setItem('large_export:more:v1', '{"search":true,"output":true,"azure":true}'));
   const q6 = await qctx6.newPage();
   q6.on('pageerror', (e) => { throw e; });
   q6.on('dialog', (d) => d.accept());

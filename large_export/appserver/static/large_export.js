@@ -34,7 +34,7 @@
 })(typeof self !== 'undefined' ? self : this, function () {
   'use strict';
 
-  var VERSION = '1.13.0';
+  var VERSION = '1.14.0';
   var CHECKPOINT_VERSION = 2;
   var CHECKPOINT_KEY = 'large_export:checkpoint:v2';
   var INTERNAL_KEEP = { _time: true, _raw: true };
@@ -2713,11 +2713,6 @@
     '        <label title="A relative time such as -7d@d, or pick a date and time.">Earliest<input name="earliest" value="-24h@h"><input type="datetime-local" class="lx-dt" data-for="earliest" aria-label="Pick the earliest date and time"></label>',
     '        <label title="A relative time such as now or @d, or pick a date and time.">Latest<input name="latest" value="now"><input type="datetime-local" class="lx-dt" data-for="latest" aria-label="Pick the latest date and time"></label>',
     '        <label title="Each slice runs as a separate search job. 0 = no slicing (needed for global stats/sort/dedup).">Slice size (0 = none)<input name="slice" value="1h"></label>',
-    '        <label>Parallel jobs<input name="parallel" type="number" min="1" max="8" value="2"></label>',
-    '        <label>App context<input name="app" value="search"></label>',
-    '        <label>max_count per job<input name="maxCount" type="number" min="0" value="5000000"></label>',
-    '        <label title="Leave on Default unless you know the search needs another mode. Fast skips field discovery.">Search mode<select name="searchMode"><option value="">Default</option><option value="fast">Fast</option><option value="smart">Smart</option><option value="verbose">Verbose</option></select></label>',
-    '        <label title="Used when slices are sized automatically.">Target rows per slice<input name="targetRows" type="number" min="1000" value="200000"></label>',
     '      </div>',
     '      <div class="lx-quick">Quick ranges:',
     '        <button class="btn lx-q" data-e="-24h@h" data-l="now">Last 24 hours</button>',
@@ -2733,38 +2728,53 @@
     '        <div class="lx-utc" aria-live="polite"><div>Earliest in UTC: <b class="lx-utc-earliest"></b></div><div>Latest in UTC: <b class="lx-utc-latest"></b></div><div class="lx-range"></div></div>',
     '      </div>',
     '      <div class="lx-hint lx-time-hint"></div>',
+    '      <details class="lx-more" data-more="search"><summary>More search options</summary>',
+    '      <div class="lx-grid">',
+    '        <label>Parallel jobs<input name="parallel" type="number" min="1" max="8" value="2"></label>',
+    '        <label>App context<input name="app" value="search"></label>',
+    '        <label>max_count per job<input name="maxCount" type="number" min="0" value="5000000"></label>',
+    '        <label title="Leave on Default unless you know the search needs another mode. Fast skips field discovery.">Search mode<select name="searchMode"><option value="">Default</option><option value="fast">Fast</option><option value="smart">Smart</option><option value="verbose">Verbose</option></select></label>',
+    '        <label title="Used when slices are sized automatically.">Target rows per slice<input name="targetRows" type="number" min="1000" value="200000"></label>',
+    '      </div>',
     '      <label class="lx-check"><input type="checkbox" name="autoSlice"> Size slices automatically: count the events first (one extra search over the whole range), then cut slices of about the target size. Also warns about periods too dense to export.</label>',
     '      <label class="lx-check"><input type="checkbox" name="countCheck"> Count check: also run "| stats count" for every slice and warn if it differs from the rows exported (doubles the number of searches)</label>',
     '      <label class="lx-check"><input type="checkbox" name="auditTag" checked> Tag the searches with a comment (```large_export:id```) so admins can find exports in the audit log</label>',
     '      <label class="lx-check"><input type="checkbox" name="allFields"> Extract all fields (rf=*). Slower; only needed for raw event searches without an explicit field list.</label>',
+    '      </details>',
     '    </div>',
     '    <div class="lx-mode-sid" hidden><label>Search job ID (SID)<input name="sid" placeholder="1733300000.12345"></label></div>',
     '  </fieldset>',
     '  <fieldset class="lx-section"><legend>Output</legend>',
     '    <div class="lx-grid">',
     '      <label>Format<select name="format"><option value="csv">CSV</option><option value="tsv">TSV (tab-separated)</option><option value="jsonl">JSON Lines</option><option value="raw">Raw events (_raw only)</option></select></label>',
-    '      <label title="Newest first costs nothing. Oldest first adds | reverse to every slice, which is slower.">Row order<select name="order"><option value="newest">Newest first</option><option value="oldest">Oldest first</option></select></label>',
     '      <label>Split every N MB/GB<input name="maxBytes" value="1GB"></label>',
-    '      <label>Split every N rows<input name="maxRows" value="0"></label>',
-    '      <label>Rows per request<input name="pageSize" type="number" min="1" value="50000"></label>',
-    '      <label>Requests in flight<input name="pageParallel" type="number" min="1" max="6" value="4"></label>',
     '      <label>File name prefix<input name="prefix" value=""></label>',
-    '      <label title="Cap on the requests sent to Splunk per second, to be gentle on a busy search head. 0 = no cap.">Max requests per second<input name="maxRequestsPerSec" type="number" min="0" step="0.5" value="0"></label>',
-    '      <label title="How the _time column is written.">_time format<select name="timeFormat"><option value="iso">Date and time (as Splunk returns it)</option><option value="epoch">Epoch seconds</option></select></label>',
     '    </div>',
     '    <label class="lx-block">Fields (optional, comma-separated: fixes the column order and drops everything else)<input name="fieldList" placeholder="_time, host, source, _raw"></label>',
     '    <div class="lx-row"><button class="btn lx-fields-pick" title="Runs the search on a sample of 1,000 results and lists the fields found.">Pick fields...</button></div>',
     '    <div class="lx-fields-list" hidden></div>',
-    '    <label class="lx-check"><input type="checkbox" name="bom"> Excel-friendly CSV/TSV: start each file with a UTF-8 byte order mark, so Excel shows accented and non-Latin text correctly</label>',
     '    <label class="lx-check"><input type="checkbox" name="gzip" checked> gzip-compress each file (.gz)</label>',
+    '    <details class="lx-more" data-more="output"><summary>More output options</summary>',
+    '    <div class="lx-grid">',
+    '      <label title="Newest first costs nothing. Oldest first adds | reverse to every slice, which is slower.">Row order<select name="order"><option value="newest">Newest first</option><option value="oldest">Oldest first</option></select></label>',
+    '      <label>Split every N rows<input name="maxRows" value="0"></label>',
+    '      <label>Rows per request<input name="pageSize" type="number" min="1" value="50000"></label>',
+    '      <label>Requests in flight<input name="pageParallel" type="number" min="1" max="6" value="4"></label>',
+    '      <label title="Cap on the requests sent to Splunk per second, to be gentle on a busy search head. 0 = no cap.">Max requests per second<input name="maxRequestsPerSec" type="number" min="0" step="0.5" value="0"></label>',
+    '      <label title="How the _time column is written.">_time format<select name="timeFormat"><option value="iso">Date and time (as Splunk returns it)</option><option value="epoch">Epoch seconds</option></select></label>',
+    '    </div>',
+    '    <label class="lx-check"><input type="checkbox" name="bom"> Excel-friendly CSV/TSV: start each file with a UTF-8 byte order mark, so Excel shows accented and non-Latin text correctly</label>',
     '    <label class="lx-check"><input type="checkbox" name="hash" checked> Record a SHA-256 checksum of every file in the manifest (needed by "Verify a folder")</label>',
     '    <label class="lx-check"><input type="checkbox" name="notify" checked> Show a desktop notification when the export finishes or stops while this tab is in the background</label>',
     '    <label class="lx-check"><input type="checkbox" name="dropInternal" checked> Drop internal fields (_bkt, _cd, _si, ...) except _time and _raw</label>',
+    '    </details>',
     '  </fieldset>',
     '  <fieldset class="lx-section lx-azure"><legend>Upload to Azure Blob storage (optional)</legend>',
+    '    <details class="lx-more" data-more="azure"><summary>Set up an upload instead of a folder</summary>',
     '    <label class="lx-block" title="Not saved anywhere: paste it again to resume an upload.">Container SAS URL (needs create and write permission)<input class="lx-azure-url" type="password" autocomplete="off" spellcheck="false" placeholder="https://account.blob.core.windows.net/container?sv=...&amp;sig=..."></label>',
     '    <div class="lx-hint">Files go straight to the container instead of a folder. The storage account needs a CORS rule that allows this Splunk site (methods PUT, DELETE, OPTIONS; headers *).</div>',
     '    <div class="lx-row"><button class="btn lx-start-azure">Upload to Azure &amp; start</button></div>',
+    '    </details>',
     '  </fieldset>',
     '  </div><div class="lx-side">',
     '  <div class="lx-section lx-run"><div class="lx-legend">Start</div>',
@@ -3553,6 +3563,29 @@
       SETTING_FIELDS.forEach(function (n) { var el = field(n); out[n] = el.type === 'checkbox' ? el.checked : el.value; });
       return out;
     }
+    // ---- "More options" sections: remembered, and opened when they hold a changed setting ----
+    var MORE_KEY = 'large_export:more:v1';
+    var moreEls = Array.prototype.slice.call(rootEl.querySelectorAll('details.lx-more'));
+    function loadMore() { try { return JSON.parse(win.localStorage.getItem(MORE_KEY) || '{}') || {}; } catch (e) { return {}; } }
+    function changedIn(d) {
+      return Array.prototype.some.call(d.querySelectorAll('input, select'), function (el) {
+        if (el.type === 'checkbox') return el.checked !== el.defaultChecked;
+        if (el.tagName === 'SELECT') return Array.prototype.some.call(el.options, function (o) { return o.selected !== o.defaultSelected; }) && el.selectedIndex > 0;
+        return el.value !== el.defaultValue;
+      });
+    }
+    function openChangedMore() {
+      var saved = loadMore();
+      moreEls.forEach(function (d) { if (saved[d.getAttribute('data-more')] || changedIn(d)) d.open = true; });
+    }
+    moreEls.forEach(function (d) {
+      d.addEventListener('toggle', function () {
+        var saved = loadMore();
+        saved[d.getAttribute('data-more')] = d.open;
+        try { win.localStorage.setItem(MORE_KEY, JSON.stringify(saved)); } catch (ignore) { /* optional */ }
+      });
+    });
+
     function applySnapshot(snap) {
       SETTING_FIELDS.forEach(function (n) { if (field(n).type !== 'checkbox' || !field(n).disabled) setField(n, snap[n]); });
       setField('prefix', snap.prefix || '');
@@ -3563,6 +3596,7 @@
       showUtc();
       showRange();
       showSinceLast();
+      openChangedMore();
     }
     var PROFILES_KEY = 'large_export:profiles:v1';
     var profileSel = $('.lx-profile');
@@ -3852,6 +3886,7 @@
     }
 
     restoreSettings();
+    openChangedMore();
     if (tzSelect.selectedIndex < 0) tzSelect.value = '';
     pickers.forEach(syncPicker);
     showUtc();
