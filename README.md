@@ -19,7 +19,7 @@ See [docs/RESEARCH.md](docs/RESEARCH.md) for the problem analysis and the other 
 
 ### Install
 ```bash
-./tools/package_app.sh          # -> dist/large_export-1.12.0.spl (a built copy is committed in dist/)
+./tools/package_app.sh          # -> dist/large_export-1.14.0.spl (a built copy is committed in dist/)
 ```
 - **Splunk Cloud**: Apps → Manage Apps → *Upload App* (private app). It goes through automated vetting. The app has no Python, no REST handlers, no inputs and no outbound connections, only a Simple XML dashboard with a JS/CSS file.
 - **Splunk Enterprise**: Apps → Install app from file, or untar into `$SPLUNK_HOME/etc/apps/`.
@@ -42,6 +42,10 @@ Output: `prefix_part00001.csv.gz`, `prefix_part00002.csv.gz`, … plus `prefix_m
 **Verify a folder** re-reads a finished export and checks every file against the manifest: present, right size, right SHA-256, no leftovers.
 
 **Time range.** Earliest and Latest take Splunk relative times (`-7d@d`, `@d`, `now`), or pick a date and time with the pickers under each box. "Time zone for picked times" sets the zone of the pickers: this computer's zone (the default), UTC, or any named zone. The form shows what Earliest and Latest are in UTC. Picked times are sent to Splunk as exact epoch times, so the user's Splunk time-zone preference does not shift them. Changing the zone keeps the picked clock time.
+
+**New in 1.14.0.** Rarely changed settings are folded into "More search options", "More output options" and the Azure set-up. A section opens by itself when it holds a setting that differs from the default, and the app remembers which ones you opened.
+
+**New in 1.13.0.** On a wide window (1360 px or more) the form is on the left and the start buttons, status and log stay in view on the right. Progress is drawn at most once per screen frame, and the log only follows the newest line while you are at its end.
 
 **New in 1.12.0.** Page design: a header with the version, a "Start" card for the buttons, icons on the section headings, and a status card with a state badge (Searching, Downloading, Paused, Finished, Stopped with an error), the percentage, and figures for slices, rows, size, files, speed and time left.
 
@@ -171,7 +175,7 @@ The package passes Splunk AppInspect 4.4.0 with no errors, failures or warnings,
 
 ```bash
 pip install splunk-appinspect
-splunk-appinspect inspect dist/large_export-1.12.0.spl --mode precert --included-tags cloud --included-tags private_app
+splunk-appinspect inspect dist/large_export-1.14.0.spl --mode precert --included-tags cloud --included-tags private_app
 ```
 
 This is the same static check Splunk Cloud runs when you upload a private app. It is not a substitute for installing it on your stack.

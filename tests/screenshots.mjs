@@ -93,6 +93,8 @@ try {
   });
   fs.writeFileSync(path.join(out, 'folder_contents.txt'), listing.map(([name, size]) => name.padEnd(40) + String(size).padStart(12) + ' bytes').join('\n') + '\n');
 
+  // The rarely used settings are folded away: open them, as a user would (the app remembers it).
+  await page.evaluate(() => document.querySelectorAll('.lx details.lx-more').forEach((d) => { d.open = true; }));
   await page.selectOption('select[name=format]', 'raw');
   await page.check('input[name=autoSlice]');
   await page.check('input[name=countCheck]');

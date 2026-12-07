@@ -162,7 +162,8 @@
    Page design (1.12.0): header, section icons, start card, status card
    with a state badge and figures.
    ------------------------------------------------------------------ */
-.lx { max-width: 1120px; padding: 0 20px 20px; overflow: hidden; border: 1px solid var(--lx-line); }
+.lx { max-width: 1120px; padding: 0 20px 20px; border: 1px solid var(--lx-line); }
+.lx .lx-head { border-radius: 9px 9px 0 0; }
 
 /* header */
 .lx .lx-head {
@@ -228,3 +229,37 @@
 @media (prefers-reduced-motion: reduce) { .lx .lx-state::before { animation: none !important; } }
 /* The figures replace the one-line summary while an export runs. */
 .lx .lx-tiles:not([hidden]) + .lx-stats { display: none; }
+
+/* ------------------------------------------------------------------
+   Layout (1.13.0): on a wide window the form is on the left and the
+   start buttons, status and log stay in view on the right.
+   ------------------------------------------------------------------ */
+.lx .lx-status { margin-top: 0; }
+@media (min-width: 1360px) {
+  .lx { max-width: 1680px; }
+  .lx .lx-cols { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(460px, 1fr); gap: 0 18px; align-items: start; }
+  .lx .lx-main, .lx .lx-side { min-width: 0; }
+  .lx .lx-side { position: sticky; top: 10px; max-height: calc(100vh - 20px); display: flex; flex-direction: column; }
+  .lx .lx-side > * { flex: 0 0 auto; }
+  .lx .lx-side .lx-log { flex: 1 1 auto; min-height: 120px; max-height: none; margin-top: 0; }
+  .lx .lx-side .lx-log > div { padding-left: 8px; text-indent: 0; overflow-wrap: anywhere; }
+  .lx .lx-side .lx-tiles { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .lx .lx-side .lx-status { margin-bottom: 14px; }
+}
+
+/* "More options": rarely changed settings are folded away (1.14.0). */
+.lx details.lx-more { margin-top: 12px; border-top: 1px solid #edf0f3; padding-top: 10px; }
+.lx details.lx-more > summary {
+  cursor: pointer; display: inline-flex; align-items: center; gap: 7px; list-style: none; user-select: none;
+  font-size: 13px; font-weight: 600; color: var(--lx-accent); padding: 3px 8px 3px 4px; border-radius: 5px;
+}
+.lx details.lx-more > summary::-webkit-details-marker { display: none; }
+.lx details.lx-more > summary::before {
+  content: ""; width: 7px; height: 7px; border-right: 2px solid currentColor; border-bottom: 2px solid currentColor;
+  transform: rotate(-45deg); transition: transform .15s; margin: 0 2px 0 3px;
+}
+.lx details.lx-more[open] > summary::before { transform: rotate(45deg); }
+.lx details.lx-more > summary:hover { background: #eef4fd; }
+.lx details.lx-more > summary:focus-visible { outline: none; box-shadow: 0 0 0 3px rgba(31, 111, 214, .25); }
+.lx .lx-azure details.lx-more { margin-top: 0; border-top: 0; padding-top: 0; }
+.lx .lx-azure legend { border-bottom: 0; margin-bottom: 4px; padding-bottom: 0; }

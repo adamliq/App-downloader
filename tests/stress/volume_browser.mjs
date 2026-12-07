@@ -61,6 +61,7 @@ try {
   let crashed = false;
   page.on('crash', () => { crashed = true; console.error('\nRENDERER CRASHED'); });
   page.on('console', (m) => { if (m.type() === 'error' || m.type() === 'warning') console.error('\nCONSOLE', m.type(), m.text()); });
+  await page.addInitScript(() => localStorage.setItem('large_export:more:v1', '{"search":true,"output":true,"azure":true}'));
   await page.addInitScript(() => {
     window.showDirectoryPicker = async () => (await navigator.storage.getDirectory()).getDirectoryHandle('volume', { create: true });
   });
